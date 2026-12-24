@@ -1,0 +1,38 @@
+# Example GitHub Actions job for PostgreSQL privilege/RLS regression gating.
+# Copy into your application repository under `.github/workflows/pg-guard.yml`.
+name: PostgreSQL Guard
+
+on:
+  pull_request:
+
+jobs:
+  pg-audit:
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: ci_ephemeral_password
+          POSTGRES_DB: app_ci
+        ports:
+          - 127.0.0.1:5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d app_ci"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          persist-credentials: false
+      # Apply your project's database migrations here before running audit.
+      - name: Run Veil DB Guard read-only audit (regression gate)
+        env:
+          VDG_DSN: postgres://postgres:ci_ephemeral_password@127.0.0.1:5432/app_ci
+        run: |
+          veil-db-guard audit \
+            --dsn-env VDG_DSN \
+            --policy examples/pg-audit-policy.yaml \
+            --baseline .veil/baseline-audit.json \
+            --out runs/pg-audit \
+            --emit-sql runs/pg-audit/hardening.sql

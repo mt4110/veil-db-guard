@@ -1,0 +1,27 @@
+schema_version: 1
+app_roles:
+  - app_user
+schemas:
+  - public
+
+# Documented exemptions require a non-empty reason and remain visible as PASS notes in reports.
+exempt_rls_tables:
+  - table: public.schema_migrations
+    reason: "Migration history table managed outside tenant isolation"
+
+exempt_delete_tables:
+  - table: public.session_tokens
+    reason: "Application expires individual user sessions"
+
+exempt_views: []
+
+exempt_security_definer_functions: []
+
+exempt_sensitive_columns:
+  - column: public.users.email
+    reason: "Profile response requires email column under tenant RLS"
+
+# Additional substring patterns merged with the built-in PII/secret heuristic list.
+extra_sensitive_patterns:
+  - my_number
+  - bank_account

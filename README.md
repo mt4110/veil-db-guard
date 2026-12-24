@@ -26,10 +26,14 @@ DB設定を変更せず、顧客データの行も読まずに `pg_catalog` だ�
 
 ```sh
 export VDG_DSN="postgres://readonly_auditor@127.0.0.1:5432/app"
-cargo run --locked -- audit --dsn-env VDG_DSN --app-role app_user
+# 初回診断＋レビュー用是正SQLドラフト出力
+cargo run --locked -- audit --dsn-env VDG_DSN --app-role app_user --out runs/audit --emit-sql runs/audit/hardening.sql
+
+# 既存負債をベースライン化し、CIでは新規退行だけ止める
+cargo run --locked -- audit --dsn-env VDG_DSN --policy examples/pg-audit-policy.yaml --baseline .veil/baseline-audit.json
 ```
 
-実測設計と結果は [PostgreSQL権限・RLS実測と監査](docs/pg-audit-and-rls-bench.md) を参照してください。
+マイグレーション後検証との統合（`verify-migration --with-audit`）やCIテンプレートは [運用ガイド](docs/pg-guard-guide.md)、実測設計と結果は [PostgreSQL権限・RLS実測と監査](docs/pg-audit-and-rls-bench.md) を参照してください。
 
 ### 3. オフライン計画の生成（従来CLI）
 

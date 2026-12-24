@@ -1,5 +1,21 @@
 # マイルストーン
 
+## 現行トラック: 小・中規模PostgreSQLガード（G0–G4）
+
+既存のクラウド閉鎖・形式的受入（`M`/`T`/`C`/`K`）は履歴・拡張基盤として下に保持しつつ、**パッと使って利用価値が出る中核**を `G0–G4` の5段階で進めています。[運用ガイド](pg-guard-guide.md) · [実測記録](pg-audit-and-rls-bench.md)
+
+| ID | 到達点 | 主な成果 | 状態 |
+| --- | --- | --- | --- |
+| G0 | 棚卸し・退避・Python完全撤去 | 未コミット整理、退避ブランチ確保、Pythonヘルパー・テストモックの全Rust化 | 完了（PR #1） |
+| G1 | 隔離PG実測ラボ（`bench-rls`） | L0/L1/L2・GUC未設定/偽装・バイパス条件8種・遅延（p50/p95/p99）の純Rust計測 | 完了（PR #1） |
+| G2 | 読取専用監査MVP（`audit`） | `pg_catalog` 読取専用監査・是正SQLドラフト出力・実PG17修正前後検証 | 完了（PR #1） |
+| G3 | 移行後チェック統合・CI退行ゲート | `verify-migration --with-audit`、ベースライン差分（`--baseline`）、CIテンプレート | 実装・検証中（PR #2） |
+| G4 | 運用ポリシー・拡張監査・是正SQL出力 | YAML/JSON免除ポリシー（`--policy`）、`--emit-sql`、追加4検査（`public` CREATE / `pg_default_acl` / GUC hygiene / `SECURITY DEFINER` `search_path`・`row_security`）、ガイド統合 | 実装・検証中（PR #2） |
+
+---
+
+## 過去の記録（M/T/C/K系列）
+
 K12の限定補償まで実装・ローカル検証済みです。各作業の現在地は[タスク一覧](tasks.md)を参照してください。以下は設計段階ごとの到達点と当時の判断を残した記録です。
 
 ## 過去の更新記録

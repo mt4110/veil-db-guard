@@ -1,6 +1,22 @@
 # タスク一覧
 
-## 現在地
+## 現行トラック（G0–G4）
+
+| ID | 段階 | 作業 | 状態 |
+| --- | --- | --- | --- |
+| G0-1 | G0 | 未コミット変更を棚卸ししローカル退避ブランチへ保全、`.DS_Store` 削除 | 完了 |
+| G0-2 | G0 | Pythonスクリプト・テストモック全件をRustへ置換、`build.rs` からPython参照を撤去 | 完了 |
+| G1-1 | G1 | `veil-db-guard bench-rls`（Docker隔離PG17、L0/L1/L2、GUC未設定/偽装、バイパス8種、遅延計測） | 完了（実PG17.12・20,000行計測済） |
+| G2-1 | G2 | `veil-db-guard audit`（`default_transaction_read_only=on`、是正SQLドラフト） | 完了（実PG17.12で修正前後検証済） |
+| G3-1 | G3 | `--baseline` 差分判定（新規Fail/UnknownのみCI停止、既知負債は容認・解消を明示） | 実装済・実機検証中 |
+| G3-2 | G3 | `verify-migration --with-audit` 統合（`--audit-user` / `--policy` / `--baseline` / `--out`）とCIテンプレート | 実装済・実機検証中 |
+| G4-1 | G4 | YAML/JSON免除ポリシー（`--policy`、`reason` 必須、レポート上で可視化） | 実装済・実機検証中 |
+| G4-2 | G4 | 拡張検査（`public` CREATE / `pg_default_acl` / `rls_guc_hygiene` / `SECURITY DEFINER` `search_path`・`PUBLIC`実行 / `row_security`）と `--emit-sql` | 実装済・実機検証中 |
+| G4-3 | G4 | 運用ガイド・README・マイルストーン/タスク表の整理 | 完了 |
+
+---
+
+## 過去の記録（現在地・K/T/C系列）
 
 K12の限定補償まで実装し、ローカルで検証しました。GCPの実機試験は過去の専用環境での限定範囲です。既存DBへの保護導入全体、K12の実GCP更新、実RDS Proxyの検証は残っています。[対応表](support-matrix.md)
 
