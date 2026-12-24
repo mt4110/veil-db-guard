@@ -36,7 +36,7 @@ mise run build
 
 mise本体はbootstrap toolとして既存版を利用し、今回の確認版は2026.1.4です。グローバルの既定Rustやmise自体は更新していません。外部のAWS/GCP CLI、Auth Proxy、psqlは別の対象環境依存であり、今回のcore offline tasksでは起動しません。native adapterの配布・対応版はK05側で管理します。
 
-Nixを追加する場合も、対応するOS/CPUとruntime条件を示します。Nixの利用だけで「どのLinuxでも動作する」とは表示しません。[Nix自身の対応platform](https://nix.dev/manual/nix/stable/installation/supported-platforms.html)と、Veilの動作確認範囲は別です。現在の確認はmacOS ARM64で、Linux上の実行は未確認です。Linux対応の追加検証を今回開始するものではありません。
+Nixを追加する場合も、対応するOS/CPUとruntime条件を示します。Nixの利用だけで「どのLinuxでも動作する」とは表示しません。[Nix自身の対応platform](https://nix.dev/manual/nix/stable/installation/supported-platforms.html)と、Veilの動作確認範囲は別です。macOS ARM64に加え、利用者のLinux x86_64環境でビルド、703件のテスト、READMEの4コマンドの成功が報告されています。LinuxのCIはGitHub Actions上のUbuntu x86_64を対象にします。
 
 ## 今回の確認結果
 

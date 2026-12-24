@@ -526,6 +526,7 @@ pub(super) fn normalize_gcp(
         || o.principal != principal
         || o.resource != resource
         || Some(&o.generation) != c.address.target.native_ref.generation_fingerprint.as_ref()
+        || o.instance_before.private_ip.is_none()
         || !o.instance_before.matches(c)
         || o.instance_before != o.instance_after
         || o.started_at < i.request.issued_at
@@ -699,7 +700,8 @@ mod tests {
                 connection_name: "vdg-example-000000:asia-northeast1:billing-postgres".into(),
                 create_time: "2026-10-01T00:00:00Z".into(),
                 database_version: "POSTGRES_16".into(),
-                private_ip: "203.0.113.10".parse().unwrap(),
+                private_ip: Some("203.0.113.10".parse().unwrap()),
+                primary_ip: None,
             },
             instance_after: super::super::postgres::InstanceIdentity {
                 project: "vdg-example-000000".into(),
@@ -708,7 +710,8 @@ mod tests {
                 connection_name: "vdg-example-000000:asia-northeast1:billing-postgres".into(),
                 create_time: "2026-10-01T00:00:00Z".into(),
                 database_version: "POSTGRES_16".into(),
-                private_ip: "203.0.113.10".parse().unwrap(),
+                private_ip: Some("203.0.113.10".parse().unwrap()),
+                primary_ip: None,
             },
             started_at: 110,
             finished_at: 115,

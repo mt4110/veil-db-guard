@@ -7,12 +7,12 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-pub(super) struct ProcessGroup(Option<u32>);
+pub(crate) struct ProcessGroup(Option<u32>);
 impl ProcessGroup {
-    pub(super) fn new(id: Option<u32>) -> Self {
+    pub(crate) fn new(id: Option<u32>) -> Self {
         Self(id)
     }
-    pub(super) fn kill(&mut self) {
+    pub(crate) fn kill(&mut self) {
         #[cfg(unix)]
         if let Some(id) = self
             .0
@@ -43,6 +43,20 @@ async fn read<R: AsyncRead + Unpin>(stream: R, limit: usize) -> Result<Vec<u8>, 
     }
     Ok(out)
 }
+pub(crate) fn scrubbed_command(program: &Path, args: &[String]) -> Command {
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .env_clear()
+        .env("LANG", "C")
+        .env("LC_ALL", "C")
+        .env("PATH", "/usr/bin:/bin")
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    command.process_group(0);
+    command
+}
+
 pub(super) async fn run(
     program: &Path,
     args: &[String],
@@ -51,24 +65,36 @@ pub(super) async fn run(
     seconds: u64,
     cancel: &CancellationToken,
 ) -> Result<Vec<u8>, SourceError> {
+    run_until(
+        program,
+        args,
+        input,
+        max_output,
+        tokio::time::Instant::now() + Duration::from_secs(seconds),
+        cancel,
+    )
+    .await
+}
+
+pub(crate) async fn run_until(
+    program: &Path,
+    args: &[String],
+    input: &[u8],
+    max_output: usize,
+    deadline: tokio::time::Instant,
+    cancel: &CancellationToken,
+) -> Result<Vec<u8>, SourceError> {
     if cancel.is_cancelled() {
         return Err(SourceError::Cancelled);
     }
-    let mut command = Command::new(program);
+    if deadline <= tokio::time::Instant::now() {
+        return Err(SourceError::TimedOut);
+    }
+    let mut command = scrubbed_command(program, args);
     command
-        .args(args)
-        .env_clear()
-        .env("LANG", "C")
-        .env("LC_ALL", "C")
-        .env("PATH", "/usr/bin:/bin")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    #[cfg(unix)]
-    {
-        command.process_group(0);
-    }
+        .stderr(Stdio::piped());
     let mut child = command.spawn().map_err(|_| SourceError::Unavailable)?;
     let group = ProcessGroup(child.id());
     let mut stdin = child.stdin.take().ok_or(SourceError::Unavailable)?;
@@ -79,12 +105,13 @@ pub(super) async fn run(
             async { child.wait().await.map_err(|_| SourceError::Unavailable) },
             read(stdout, max_output),
             read(stderr, 8192),
-            async {
+            async move {
                 stdin
                     .write_all(input)
                     .await
                     .map_err(|_| SourceError::Unavailable)?;
-                stdin.shutdown().await.map_err(|_| SourceError::Unavailable)
+                drop(stdin);
+                Ok(())
             }
         )?;
         if !status.success() {
@@ -93,7 +120,7 @@ pub(super) async fn run(
         Ok(output)
     };
     let result = tokio::select! {biased;_=cancel.cancelled()=>Err(SourceError::Cancelled),
-    value=tokio::time::timeout(Duration::from_secs(seconds),work)=>value.unwrap_or(Err(SourceError::TimedOut))};
+    value=tokio::time::timeout_at(deadline,work)=>value.unwrap_or(Err(SourceError::TimedOut))};
     drop(group);
     if result.is_err() {
         let _ = child.kill().await;
@@ -126,6 +153,25 @@ mod tests {
             b"::"
         );
     }
+    #[tokio::test]
+    async fn closes_child_stdin_after_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = helper(dir.path(), "/bin/cat");
+        assert_eq!(
+            run(
+                &path,
+                &[],
+                b"capture-request",
+                64,
+                2,
+                &CancellationToken::new()
+            )
+            .await
+            .unwrap(),
+            b"capture-request"
+        );
+    }
+
     #[tokio::test]
     async fn stdout_and_stderr_are_bounded_and_errors_never_echo_output() {
         let dir = tempfile::tempdir().unwrap();

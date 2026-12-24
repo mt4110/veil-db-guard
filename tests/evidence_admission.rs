@@ -62,6 +62,7 @@ impl Lab {
                 zone: "asia-northeast1-a".into(),
                 instance_id: "9876543210".into(),
                 created_at_unix: 1,
+                jwt_created_at_unix: None,
                 service_account: "billing-app@vdg-example-000000.iam.gserviceaccount.com".into(),
                 service_account_id: "123456789012345678901".into(),
             },

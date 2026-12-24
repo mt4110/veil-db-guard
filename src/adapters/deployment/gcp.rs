@@ -16,7 +16,7 @@ use crate::{
     core::{
         capability::ActionKind,
         change::PreparedChange,
-        operation::{DispatchTicket, EffectState, StepReceipt, StepRecord, StepState},
+        operation::{DispatchTicket, EffectState, StepReceipt, StepRecord, StepState, StoreError},
         orchestrator::{ExecutorError, StepExecutor},
         owned_iam::{OwnedIamBinding, OwnedIamDeltaReceipt, numeric_id, valid_etag},
         plan::PlanStep,
@@ -33,12 +33,19 @@ use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
     process::Stdio,
-    time::Duration,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
+pub mod c3_comparison;
+#[cfg(unix)]
+pub mod c3_runtime;
+pub mod connector_change;
+pub mod direct_denial;
 mod owned_iam;
+
 use owned_iam::{IamPolicy, PolicySnapshot, binding_value, has_title};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1621,7 +1628,39 @@ pub struct GcloudProvider {
     identity: String,
     cancel: CancellationToken,
     probe: Option<(GcpConfig, LiveTools)>,
+    read_credential: Option<Arc<ScopedReadCredential>>,
+    transport_profile: Option<Arc<Mutex<ReadbackTransportProfile>>>,
 }
+
+/// Process invocations and elapsed time for one C3 readback.
+#[derive(Clone, Copy, Debug, Default, Serialize)]
+pub struct ReadbackTransportProfile {
+    pub gcloud_config: ReadbackTransportStage,
+    pub gcloud_token: ReadbackTransportStage,
+    pub curl: ReadbackTransportStage,
+}
+
+/// Attempted process invocations, including failures, and their combined time.
+#[derive(Clone, Copy, Debug, Default, Serialize)]
+pub struct ReadbackTransportStage {
+    pub calls: u64,
+    pub elapsed_millis: u64,
+}
+
+struct ScopedReadCredential {
+    token: String,
+    deadline: Instant,
+}
+
+impl ScopedReadCredential {
+    fn check(&self, cancel: &CancellationToken) -> Result<(), ProviderError> {
+        if cancel.is_cancelled() || Instant::now() >= self.deadline {
+            return Err(ProviderError::Unavailable);
+        }
+        Ok(())
+    }
+}
+
 impl GcloudProvider {
     pub fn new(
         gcloud: PathBuf,
@@ -1647,6 +1686,8 @@ impl GcloudProvider {
             identity: identity.into(),
             cancel,
             probe: None,
+            read_credential: None,
+            transport_profile: None,
         })
     }
     pub fn with_probe(
@@ -1664,10 +1705,106 @@ impl GcloudProvider {
         self.probe = Some((config, tools));
         Ok(self)
     }
+
+    fn readback_provider(&self) -> Self {
+        Self {
+            gcloud: self.gcloud.clone(),
+            curl: self.curl.clone(),
+            email: self.email.clone(),
+            unique_id: self.unique_id.clone(),
+            identity: self.identity.clone(),
+            cancel: self.cancel.clone(),
+            probe: None,
+            read_credential: self.read_credential.clone(),
+            transport_profile: self.transport_profile.clone(),
+        }
+    }
+
+    fn with_readback_transport_profile<T>(
+        &self,
+        read: impl FnOnce(&mut Self) -> T,
+    ) -> (T, ReadbackTransportProfile) {
+        let profile = Arc::new(Mutex::new(ReadbackTransportProfile::default()));
+        let mut provider = Self {
+            transport_profile: Some(Arc::clone(&profile)),
+            ..self.readback_provider()
+        };
+        let result = read(&mut provider);
+        let profile = *profile.lock().expect("transport profile lock");
+        (result, profile)
+    }
+
+    /// C3's read-only transport uses one token for the enclosing read window.
+    /// The caller still verifies the configured numeric account identity with
+    /// the authenticated IAM reads. Failed transfers invalidate this scope.
+    fn with_scoped_read_credential<T>(
+        &self,
+        max_age: Duration,
+        read: impl FnOnce(&mut Self) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        if self.read_credential.is_some() {
+            return Err(StoreError::Invalid);
+        }
+        if max_age.is_zero() {
+            return Err(StoreError::Stale);
+        }
+        let deadline = Instant::now()
+            .checked_add(max_age)
+            .ok_or(StoreError::Invalid)?;
+        let token = self.token().map_err(|_| StoreError::Unresolved)?;
+        if Instant::now() >= deadline {
+            return Err(StoreError::Stale);
+        }
+        if self.cancel.is_cancelled() {
+            return Err(StoreError::Unresolved);
+        }
+        // End parallel requests on failure without cancelling the original provider.
+        let cancel = self.cancel.child_token();
+        let _scope = cancel.clone().drop_guard();
+        let mut scoped = Self {
+            read_credential: Some(Arc::new(ScopedReadCredential { token, deadline })),
+            cancel: cancel.clone(),
+            ..self.readback_provider()
+        };
+        let result = read(&mut scoped)?;
+        if Instant::now() >= deadline {
+            return Err(StoreError::Stale);
+        }
+        if cancel.is_cancelled() {
+            return Err(StoreError::Unresolved);
+        }
+        Ok(result)
+    }
+
+    fn transport_process(
+        &self,
+        stage: fn(&mut ReadbackTransportProfile) -> &mut ReadbackTransportStage,
+        program: &Path,
+        args: &[String],
+        input: &[u8],
+    ) -> Result<Vec<u8>, ProviderError> {
+        let Some(profile) = &self.transport_profile else {
+            return run_process(program, args, input, &self.cancel);
+        };
+        let started = Instant::now();
+        let result = run_process(program, args, input, &self.cancel);
+        let millis = started.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
+        let mut profile = profile.lock().expect("transport profile lock");
+        let stage = stage(&mut profile);
+        stage.calls = stage.calls.saturating_add(1);
+        stage.elapsed_millis = stage.elapsed_millis.saturating_add(millis);
+        result
+    }
+
     fn token(&self) -> Result<String, ProviderError> {
         let properties_args = ["config", "list", "--all", "--format=json(auth.disable_credentials,auth.disable_ssl_validation,auth.credential_file_override,auth.access_token_file,auth.authorization_token_file,auth.impersonate_service_account,auth.token_host,auth.mtls_token_host,auth.auth_host,core.universe_domain,core.custom_ca_certs_file,api_endpoint_overrides,proxy)", "--quiet", "--verbosity=none"]
             .iter().map(|v| (*v).into()).collect::<Vec<String>>();
-        let properties = run_process(&self.gcloud, &properties_args, &[], &self.cancel)?;
+        let properties = self.transport_process(
+            |profile| &mut profile.gcloud_config,
+            &self.gcloud,
+            &properties_args,
+            &[],
+        )?;
         let properties: Value =
             serde_json::from_slice(&properties).map_err(|_| ProviderError::Precondition)?;
         if !properties.is_object() {
@@ -1682,7 +1819,12 @@ impl GcloudProvider {
             "--quiet".into(),
             "--verbosity=none".into(),
         ];
-        let bytes = run_process(&self.gcloud, &args, &[], &self.cancel)?;
+        let bytes = self.transport_process(
+            |profile| &mut profile.gcloud_token,
+            &self.gcloud,
+            &args,
+            &[],
+        )?;
         let token = String::from_utf8(bytes)
             .map_err(|_| ProviderError::Unavailable)?
             .trim()
@@ -1733,31 +1875,110 @@ impl GcloudProvider {
         mutation: bool,
         before_send: &mut BeforeIamSend<'_>,
     ) -> Result<Vec<u8>, ProviderError> {
-        if ![
-            "sqladmin.googleapis.com",
-            "cloudresourcemanager.googleapis.com",
-            "iam.googleapis.com",
-        ]
-        .contains(&host)
-            || !path.starts_with("/v1/")
-            || path.chars().any(char::is_control)
-        {
+        let result = self.send_rest_bytes(host, method, path, body, mutation, before_send);
+        if let Some(credential) = &self.read_credential {
+            return result
+                .and_then(|bytes| {
+                    credential.check(&self.cancel)?;
+                    Ok(bytes)
+                })
+                .inspect_err(|_| self.cancel.cancel());
+        }
+        result
+    }
+
+    fn send_rest_bytes(
+        &self,
+        host: &str,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+        mutation: bool,
+        before_send: &mut BeforeIamSend<'_>,
+    ) -> Result<Vec<u8>, ProviderError> {
+        let allowed = match host {
+            "sqladmin.googleapis.com" => path.starts_with("/v1/"),
+            "cloudresourcemanager.googleapis.com" => {
+                path.starts_with("/v1/")
+                    || (!mutation
+                        && path.starts_with("/v3/")
+                        && ((method == "GET" && body.is_none())
+                            || (method == "POST" && path.ends_with(":getIamPolicy"))))
+            }
+            "iam.googleapis.com" => {
+                path.starts_with("/v1/")
+                    || (method == "GET"
+                        && !mutation
+                        && body.is_none()
+                        && ((path
+                            .starts_with("/v2/policies/cloudresourcemanager.googleapis.com%2F")
+                            && path.contains("/denypolicies"))
+                            || (path.starts_with("/v3/")
+                                && path.contains("/locations/global/policyBindings"))))
+            }
+            "networkconnectivity.googleapis.com" => {
+                method == "GET" && !mutation && body.is_none() && path.starts_with("/v1/projects/")
+            }
+            "compute.googleapis.com" => {
+                method == "GET"
+                    && !mutation
+                    && body.is_none()
+                    && path.starts_with("/compute/v1/projects/")
+            }
+            _ => false,
+        };
+        if !allowed || path.chars().any(char::is_control) {
             return Err(ProviderError::Precondition);
         }
-        let token = self.token()?;
+        let fresh_token;
+        let token = if let Some(credential) = &self.read_credential {
+            let iam_account_policy = host == "iam.googleapis.com"
+                && body.is_none()
+                && path
+                    .strip_prefix("/v1/projects/")
+                    .and_then(|path| {
+                        path.strip_suffix(":getIamPolicy?options.requestedPolicyVersion=3")
+                    })
+                    .and_then(|path| path.split_once("/serviceAccounts/"))
+                    .is_some_and(|(project, account)| {
+                        segment(project)
+                            && !account.is_empty()
+                            && account.bytes().all(|byte| byte.is_ascii_digit())
+                    });
+            let resource_policy = host == "cloudresourcemanager.googleapis.com"
+                && path.starts_with("/v3/")
+                && path.ends_with(":getIamPolicy");
+            let read_only = (method == "GET" && body.is_none())
+                || (method == "POST" && (resource_policy || iam_account_policy));
+            if mutation || !read_only {
+                return Err(ProviderError::Precondition);
+            }
+            credential.check(&self.cancel)?;
+            credential.token.as_str()
+        } else {
+            fresh_token = self.token()?;
+            fresh_token.as_str()
+        };
         let mut config = format!(
             "url = {}\nrequest = {}\nheader = {}\nheader = \"Content-Type: application/json\"\n",
             curl_quote(&format!("https://{host}{path}")),
             curl_quote(method),
             curl_quote(&format!("Authorization: Bearer {token}"))
         );
+        let readback = self.transport_profile.is_some() || self.read_credential.is_some();
         if let Some(body) = body {
             config.push_str(&format!("data = {}\n", curl_quote(&body.to_string())));
+        } else if readback && method == "POST" {
+            // IAM getIamPolicy has no request body. HTTP/1.1 requires its
+            // explicit zero length, which curl does not add for -X alone.
+            config.push_str("header = \"Content-Length: 0\"\n");
         }
-        let args: Vec<String> = [
+        let mut args: Vec<String> = [
             "-q",
             "--silent",
             "--show-error",
+            "--retry",
+            "0",
             "--max-time",
             "25",
             "--proto",
@@ -1775,7 +1996,18 @@ impl GcloudProvider {
         .iter()
         .map(|v| (*v).into())
         .collect();
+        let cloud_sql_patch = host == "sqladmin.googleapis.com" && method == "PATCH";
+        if cloud_sql_patch || readback {
+            // A fresh HTTP/1.1 transfer avoids protocol-level HTTP/2 stream retries.
+            args.push("--http1.1".into());
+        }
+        if readback {
+            args.push("--globoff".into());
+        }
         before_send(&|| self.now())?;
+        if let Some(credential) = &self.read_credential {
+            credential.check(&self.cancel)?;
+        }
         if self.cancelled() {
             return Err(if mutation {
                 ProviderError::NotApplied
@@ -1783,8 +2015,14 @@ impl GcloudProvider {
                 ProviderError::Unavailable
             });
         }
-        let output =
-            run_process(&self.curl, &args, config.as_bytes(), &self.cancel).map_err(|_| {
+        let output = self
+            .transport_process(
+                |profile| &mut profile.curl,
+                &self.curl,
+                &args,
+                config.as_bytes(),
+            )
+            .map_err(|_| {
                 if mutation {
                     ProviderError::Unknown
                 } else {
@@ -1801,7 +2039,10 @@ impl GcloudProvider {
             .ok_or(ProviderError::Unknown)?;
         if !(200..300).contains(&status) {
             return Err(
-                if mutation && path.ends_with(":setIamPolicy") && matches!(status, 409 | 412) {
+                if mutation
+                    && ((path.ends_with(":setIamPolicy") && matches!(status, 409 | 412))
+                        || (cloud_sql_patch && status == 412))
+                {
                     ProviderError::Conflict
                 } else if matches!(status, 400 | 401 | 403 | 404 | 409 | 412) {
                     ProviderError::NotApplied
@@ -2703,7 +2944,13 @@ fn run_process(
             let task = async {
                 let (status, bytes, _, ()) = tokio::try_join!(
                     async { child.wait().await.map_err(|_| ProviderError::Unavailable) }, read(stdout), read(stderr),
-                    async { stdin.write_all(input).await.map_err(|_| ProviderError::Unavailable)?; stdin.shutdown().await.map_err(|_| ProviderError::Unavailable) }
+                    async move {
+                        stdin.write_all(input).await.map_err(|_| ProviderError::Unavailable)?;
+                        // curl --config - reads to EOF. Tokio's Unix shutdown
+                        // does not close the pipe; dropping ChildStdin does.
+                        drop(stdin);
+                        Ok(())
+                    }
                 )?;
                 if !status.success() { return Err(ProviderError::Unavailable); }
                 Ok(bytes)
@@ -2716,4 +2963,237 @@ fn run_process(
         })
     }).join().map_err(|_| ProviderError::Unavailable)
     })?
+}
+
+#[cfg(all(test, unix))]
+mod scoped_read_tests {
+    use super::*;
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    const IDENTITY: &str =
+        "gcp-service-account:runner@fixture-project.iam.gserviceaccount.com:12345";
+    const SQL: &str = "sqladmin.googleapis.com";
+    const IAM: &str = "cloudresourcemanager.googleapis.com";
+
+    fn script(root: &Path, name: &str, body: &str) -> PathBuf {
+        let path = root.join(name);
+        fs::write(&path, format!("#!/bin/sh\nset -eu\n{body}")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        path
+    }
+
+    fn provider(root: &Path) -> GcloudProvider {
+        let gcloud = script(
+            root,
+            "fixture-gcloud",
+            r#"case "$1 $2" in
+    'config list') printf '{}' ;;
+    'auth print-access-token')
+        test "$3" = '--impersonate-service-account=runner@fixture-project.iam.gserviceaccount.com'
+        printf 'synthetic-token'
+        ;;
+    *) exit 1 ;;
+esac
+"#,
+        );
+        let curl = script(
+            root,
+            "fixture-curl",
+            r#"case "$*" in *synthetic-token*) exit 1 ;; esac
+request=$(/bin/cat)
+case "$request" in *'Authorization: Bearer synthetic-token'*) ;; *) exit 1 ;; esac
+case "$request" in
+    *'/v1/unauthorized"'*) printf '{}\n401' ;;
+    *'/serviceAccounts/12345:getIamPolicy?'*)
+        case "$request" in
+            *'Content-Length: 0'*) printf '{}\n200' ;;
+            *) printf '{}\n411' ;;
+        esac ;;
+    *'/serviceAccounts/runner@fixture-project.iam.gserviceaccount.com"'*)
+        printf '{"email":"runner@fixture-project.iam.gserviceaccount.com","uniqueId":"12345"}\n200' ;;
+    *) printf '{}\n200' ;;
+esac
+"#,
+        );
+        GcloudProvider::new(gcloud, curl, IDENTITY, CancellationToken::new()).unwrap()
+    }
+
+    fn assert_counts(profile: ReadbackTransportProfile, config: u64, token: u64, curl: u64) {
+        assert_eq!(profile.gcloud_config.calls, config);
+        assert_eq!(profile.gcloud_token.calls, token);
+        assert_eq!(profile.curl.calls, curl);
+    }
+
+    #[test]
+    fn scoped_readback_mints_once_and_preserves_authenticated_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = provider(dir.path());
+        let (result, profile) = provider.with_readback_transport_profile(|provider| {
+            provider.with_scoped_read_credential(Duration::from_secs(30), |reader| {
+                assert_eq!(reader.execution_identity().unwrap(), IDENTITY);
+                reader
+                    .rest(SQL, "GET", "/v1/instances", None, false)
+                    .unwrap();
+                reader
+                    .rest(
+                        IAM,
+                        "POST",
+                        "/v3/projects/123:getIamPolicy",
+                        Some(&json!({})),
+                        false,
+                    )
+                    .unwrap();
+                reader
+                    .rest(
+                        "iam.googleapis.com",
+                        "POST",
+                        "/v1/projects/fixture-project/serviceAccounts/12345:getIamPolicy?options.requestedPolicyVersion=3",
+                        None,
+                        false,
+                    )
+                    .unwrap();
+                assert_eq!(reader.execution_identity().unwrap(), IDENTITY);
+                Ok(())
+            })
+        });
+        assert!(result.is_ok());
+        assert_counts(profile, 1, 1, 5);
+
+        let (result, profile) = provider.with_readback_transport_profile(|provider| {
+            provider.with_scoped_read_credential(Duration::from_secs(30), |reader| {
+                assert_eq!(reader.execution_identity().unwrap(), IDENTITY);
+                Ok(())
+            })
+        });
+        assert!(result.is_ok());
+        assert_counts(profile, 1, 1, 1);
+
+        let ((), profile) = provider.with_readback_transport_profile(|provider| {
+            for _ in 0..2 {
+                assert_eq!(provider.execution_identity().unwrap(), IDENTITY);
+            }
+        });
+        assert_counts(profile, 2, 2, 2);
+    }
+
+    #[test]
+    fn scoped_readback_validates_sdk_properties_and_numeric_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut provider = provider(dir.path());
+        provider.unique_id = "54321".into();
+        let (result, profile) = provider.with_readback_transport_profile(|provider| {
+            provider.with_scoped_read_credential(Duration::from_secs(30), |reader| {
+                assert_eq!(
+                    reader.execution_identity(),
+                    Err(ProviderError::Precondition)
+                );
+                Err::<(), _>(StoreError::Unresolved)
+            })
+        });
+        assert_eq!(result, Err(StoreError::Unresolved));
+        assert_counts(profile, 1, 1, 1);
+
+        provider.gcloud = script(
+            dir.path(),
+            "fixture-unsafe-gcloud",
+            r#"test "$1 $2" = 'config list'
+printf '{"auth":{"disable_ssl_validation":true}}'
+"#,
+        );
+        let (result, profile) = provider.with_readback_transport_profile(|provider| {
+            provider.with_scoped_read_credential(
+                Duration::from_secs(30),
+                |_| -> Result<(), StoreError> {
+                    panic!("unsafe SDK properties must stop acquisition")
+                },
+            )
+        });
+        assert_eq!(result, Err(StoreError::Unresolved));
+        assert_counts(profile, 1, 0, 0);
+    }
+
+    #[test]
+    fn scoped_readback_rejects_mutation_and_does_not_retry_unauthorized() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = provider(dir.path());
+        for (host, method, path, mutation, error, calls) in [
+            (
+                SQL,
+                "PATCH",
+                "/v1/instances",
+                true,
+                ProviderError::Precondition,
+                0,
+            ),
+            (
+                IAM,
+                "POST",
+                "/v1/projects/test:setIamPolicy",
+                false,
+                ProviderError::Precondition,
+                0,
+            ),
+            (
+                SQL,
+                "GET",
+                "/v1/unauthorized",
+                false,
+                ProviderError::NotApplied,
+                1,
+            ),
+        ] {
+            let (result, profile) = provider.with_readback_transport_profile(|provider| {
+                provider.with_scoped_read_credential(Duration::from_secs(30), |reader| {
+                    assert_eq!(reader.rest(host, method, path, None, mutation), Err(error));
+                    assert_eq!(
+                        reader.rest(SQL, "GET", "/v1/instances", None, false),
+                        Err(ProviderError::Unavailable)
+                    );
+                    Ok(())
+                })
+            });
+            assert_eq!(result, Err(StoreError::Unresolved));
+            assert_counts(profile, 1, 1, calls);
+        }
+    }
+
+    #[test]
+    fn scoped_readback_fails_closed_on_cancellation_and_expiry() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut provider = provider(dir.path());
+        let (result, profile) = provider.with_readback_transport_profile(|provider| {
+            provider.with_scoped_read_credential(Duration::ZERO, |_| -> Result<(), StoreError> {
+                panic!("expired scope must not run")
+            })
+        });
+        assert_eq!(result, Err(StoreError::Stale));
+        assert_counts(profile, 0, 0, 0);
+
+        provider.read_credential = Some(Arc::new(ScopedReadCredential {
+            token: "synthetic-token".into(),
+            deadline: Instant::now(),
+        }));
+        let (result, profile) = provider.with_readback_transport_profile(|reader| {
+            reader.rest(SQL, "GET", "/v1/instances", None, false)
+        });
+        assert_eq!(result, Err(ProviderError::Unavailable));
+        assert_counts(profile, 0, 0, 0);
+
+        provider.read_credential = None;
+        provider.cancel = CancellationToken::new();
+        let (result, profile) = provider.with_readback_transport_profile(|provider| {
+            provider.with_scoped_read_credential(Duration::from_secs(30), |reader| {
+                reader.execution_identity().unwrap();
+                reader.cancel.cancel();
+                assert_eq!(
+                    reader.rest(SQL, "GET", "/v1/instances", None, false),
+                    Err(ProviderError::Unavailable)
+                );
+                Ok(())
+            })
+        });
+        assert_eq!(result, Err(StoreError::Unresolved));
+        assert_counts(profile, 1, 1, 1);
+        assert!(!provider.cancel.is_cancelled());
+    }
 }

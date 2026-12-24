@@ -4,7 +4,8 @@ version = "0.1.0-dev"
 edition = "2024"
 rust-version = "1.98"
 publish = false
-description = "Local-first policy and change planning for existing database access protection"
+license = "Apache-2.0"
+description = "Plan, verify, and manage access protection for existing databases"
 
 [dependencies]
 clap = { version = "4.6.7", features = ["derive"] }
@@ -23,6 +24,7 @@ tokio-rustls = { version = "=0.26.6", default-features = false, features = ["rin
 mysql_async = { version = "=0.37.1", default-features = false, features = ["minimal-rust", "rustls-tls", "ring", "tls12"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "1"
+x509-cert = { version = "=0.2.5", default-features = false }
 aws-credential-types = "1"
 aws-sigv4 = { version = "1", features = ["sign-http"] }
 url = "2"

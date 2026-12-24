@@ -427,6 +427,9 @@ impl EvidenceStore {
 }
 
 impl EvidenceLedger for EvidenceStore {
+    fn context_requests(&mut self, operation_id: &str) -> Result<Vec<String>, AdmissionError> {
+        self.request_ids(operation_id)
+    }
     fn issued(&mut self, id: &str) -> Result<IssuedObservation, AdmissionError> {
         issued(self.operations.evidence_connection(), id)
     }

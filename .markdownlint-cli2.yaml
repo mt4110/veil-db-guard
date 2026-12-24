@@ -1,0 +1,8 @@
+config:
+  MD013: false
+globs:
+  - README.md
+  - README_EN.md
+  - CONTRIBUTING.md
+  - SECURITY.md
+  - LICENSE.md

@@ -4,6 +4,8 @@ pub mod approval;
 pub mod aws_runtime_cutover;
 pub mod capability;
 pub mod change;
+pub mod closure_comparison;
+
 pub mod deferred_route;
 pub mod evidence;
 pub mod k11_handoff;
@@ -27,3 +29,8 @@ pub(crate) fn hash_bytes(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     format!("{:x}", Sha256::digest(bytes))
 }
+
+pub mod c3_work;
+pub(crate) mod local_hba;
+pub mod local_recovery;
+pub mod local_work;

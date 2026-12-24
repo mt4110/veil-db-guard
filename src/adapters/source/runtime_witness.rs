@@ -14,6 +14,7 @@ use super::gce_host::SourceError;
 pub(super) const MAX_WITNESS_INPUT: usize = 64 * 1024;
 const MAX_STATEMENT: usize = 8192;
 const CONNECTOR_DOMAIN: &[u8] = b"veil-db-guard/k11/connector/v1\0";
+pub(super) const WORK_DOMAIN: &[u8] = b"veil-db-guard/c3/work/v1\0";
 const POOL_DOMAIN: &[u8] = b"veil-db-guard/k11/pool/v1\0";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -26,6 +27,17 @@ pub struct RuntimeWitnessPolicy {
     pub active_generation: u64,
     pub credential_binding_digest: String,
     pub not_before: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replacement: Option<RuntimeWitnessReplacement>,
+}
+
+/// One separately issued, same-scope capture after a pool replacement.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuntimeWitnessReplacement {
+    pub request_id: String,
+    pub bundle_digest: String,
+    pub active_generation: u64,
 }
 
 impl RuntimeWitnessPolicy {
@@ -38,6 +50,12 @@ impl RuntimeWitnessPolicy {
             || self.previous_generation == 0
             || self.active_generation <= self.previous_generation
             || self.not_before == 0
+            || self.replacement.as_ref().is_some_and(|replacement| {
+                !crate::core::policy::valid_id(&replacement.request_id)
+                    || !valid_hash(&replacement.bundle_digest)
+                    || replacement.bundle_digest == self.bundle_digest
+                    || replacement.active_generation <= self.active_generation
+            })
         {
             return Err(SourceError::Invalid);
         }
@@ -56,12 +74,16 @@ pub(super) fn key(encoded: &str) -> Result<[u8; 32], SourceError> {
         .map_err(|_| SourceError::Invalid)
 }
 
-#[derive(Debug, Deserialize)]
+/// Wire input for the registered runtime verifier. Signatures are verified
+/// against the current admission and pinned source configuration.
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Input {
+pub struct RuntimeWitnessInput {
     pub candidate: RuntimeCutoverCandidate,
     pub connector: SignedStatement,
     pub pool: SignedStatement,
+    #[serde(default)]
+    pub work: Vec<SignedStatement>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -133,6 +155,24 @@ impl RuntimeWitnessSigner {
         self.sign(
             RuntimeWitnessRole::Connector,
             CONNECTOR_DOMAIN,
+            context,
+            observed_at,
+            valid_until,
+            observation,
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn sign_work(
+        &self,
+        context: &RuntimeCaptureContext,
+        observed_at: u64,
+        valid_until: u64,
+        observation: &crate::core::c3_work::WorkObservation,
+    ) -> Result<SignedStatement, SourceError> {
+        self.sign(
+            RuntimeWitnessRole::Pool,
+            WORK_DOMAIN,
             context,
             observed_at,
             valid_until,

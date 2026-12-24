@@ -10,7 +10,7 @@ use veil_db_guard::{
 #[derive(Parser)]
 #[command(
     version,
-    about = "Database access protection with approved, opt-in native changes"
+    about = "Plan, verify, and manage access protection for existing databases"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -30,6 +30,10 @@ enum Command {
         #[arg(long)]
         allow_local_context_read: bool,
     },
+    /// Read-only PostgreSQL privilege, column exposure, RLS, and bypass-vector audit.
+    Audit(veil_db_guard::pg_audit::AuditArgs),
+    /// Benchmark L0/L1/L2 PostgreSQL privilege & RLS protections and bypass vectors in an isolated DB.
+    BenchRls(veil_db_guard::pg_rls_bench::BenchRlsArgs),
     /// Plan protection for an existing database from a common policy, offline.
     Guard {
         #[command(subcommand)]
@@ -250,6 +254,8 @@ async fn execute(cli: Cli, cancel: CancellationToken) -> Result<i32, GuardError>
                 }
             }
         }
+        Command::Audit(args) => veil_db_guard::pg_audit::execute(args, cancel).await,
+        Command::BenchRls(args) => veil_db_guard::pg_rls_bench::execute(args, cancel).await,
         Command::Guard { command } => {
             veil_db_guard::guard_cli::execute_with_cancel(command, cancel)
         }

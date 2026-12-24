@@ -11,6 +11,8 @@ use crate::core::{
 use serde::{Deserialize, Serialize};
 
 pub mod aws_runtime;
+#[cfg(target_os = "linux")]
+pub mod c3_worker;
 pub mod gcp_connector_witness;
 pub mod runtime;
 use std::collections::BTreeSet;
@@ -731,3 +733,5 @@ impl StepExecutor for BindingStepExecutor {
         self.receipt(change, step)
     }
 }
+#[cfg(unix)]
+pub mod local_app;

@@ -5,6 +5,7 @@ use super::{collector, gce_host::*, postgres::*, process};
 use crate::core::{admission::IssuedObservation, evidence::*, policy::*};
 use serde::Deserialize;
 use std::{
+    net::{IpAddr, Ipv4Addr},
     path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
@@ -94,26 +95,121 @@ struct ApiInstance {
     database_version: String,
     ip_addresses: Vec<ApiIp>,
 }
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ApiPublicInstance {
+    #[serde(default)]
+    settings: Option<ApiInstanceSettings>,
+    #[serde(default)]
+    psc_service_attachment_link: Option<String>,
+    #[serde(default)]
+    dns_name: String,
+    #[serde(default)]
+    dns_names: Vec<ApiDnsName>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ApiInstanceSettings {
+    #[serde(default)]
+    ip_configuration: Option<ApiIpConfiguration>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ApiIpConfiguration {
+    #[serde(default)]
+    ipv4_enabled: bool,
+    #[serde(default)]
+    private_network: Option<String>,
+    #[serde(default)]
+    psc_config: Option<ApiPscConfig>,
+    #[serde(default)]
+    server_ca_mode: String,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ApiPscConfig {
+    psc_enabled: bool,
+}
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ApiIp {
     r#type: String,
     ip_address: String,
 }
-fn parse_instance(bytes: &[u8]) -> Result<InstanceIdentity, SourceError> {
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ApiDnsName {
+    name: String,
+    connection_type: String,
+    dns_scope: String,
+}
+
+fn public_dns_matches(names: &[ApiDnsName], legacy: &str, expected: &str) -> bool {
+    let expected = expected.strip_suffix('.').unwrap_or(expected);
+    let dns_equal = |name: &str| {
+        name.strip_suffix('.')
+            .unwrap_or(name)
+            .eq_ignore_ascii_case(expected)
+    };
+    match names {
+        [] => !legacy.is_empty() && dns_equal(legacy),
+        [name] => {
+            name.connection_type == "PUBLIC"
+                && name.dns_scope == "INSTANCE"
+                && dns_equal(&name.name)
+                && (legacy.is_empty() || dns_equal(legacy))
+        }
+        _ => false,
+    }
+}
+
+fn selected_api_ip(ips: &[ApiIp], kind: &str) -> Option<IpAddr> {
+    let mut selected = ips.iter().filter(|ip| ip.r#type == kind);
+    let ip = selected.next()?.ip_address.parse().ok()?;
+    selected.next().is_none().then_some(ip)
+}
+
+fn public_api_ip_matches(ips: &[ApiIp], expected: Ipv4Addr) -> bool {
+    selected_api_ip(ips, "PRIMARY") == Some(IpAddr::V4(expected))
+        && !ips
+            .iter()
+            .any(|ip| !matches!(ip.r#type.as_str(), "PRIMARY" | "OUTGOING"))
+}
+
+fn parse_instance(
+    bytes: &[u8],
+    public: Option<&C3PublicConnectorBinding>,
+) -> Result<InstanceIdentity, SourceError> {
     let a: ApiInstance = serde_json::from_slice(bytes).map_err(|_| SourceError::Invalid)?;
-    let ips: Vec<_> = a
-        .ip_addresses
-        .iter()
-        .filter(|ip| ip.r#type == "PRIVATE")
-        .collect();
-    if ips.len() != 1 || a.create_time.is_empty() || a.create_time.len() > 64 {
+    if a.create_time.is_empty() || a.create_time.len() > 64 {
         return Err(SourceError::Invalid);
     }
-    let private_ip = ips[0]
-        .ip_address
-        .parse()
-        .map_err(|_| SourceError::Invalid)?;
+    let (private_ip, primary_ip) = if let Some(binding) = public {
+        let network: ApiPublicInstance =
+            serde_json::from_slice(bytes).map_err(|_| SourceError::Invalid)?;
+        let ip = network
+            .settings
+            .as_ref()
+            .and_then(|settings| settings.ip_configuration.as_ref())
+            .ok_or(SourceError::ContextUnverified)?;
+        if !ip.ipv4_enabled
+            || ip.private_network.is_some()
+            || ip.psc_config.as_ref().is_some_and(|psc| psc.psc_enabled)
+            || network.psc_service_attachment_link.is_some()
+            || ip.server_ca_mode != "GOOGLE_MANAGED_CAS_CA"
+            || !public_dns_matches(&network.dns_names, &network.dns_name, &binding.tls_hostname)
+            || !public_api_ip_matches(&a.ip_addresses, binding.target_public_ip)
+        {
+            return Err(SourceError::ContextUnverified);
+        }
+        (None, Some(binding.target_public_ip))
+    } else {
+        (
+            Some(selected_api_ip(&a.ip_addresses, "PRIVATE").ok_or(SourceError::Invalid)?),
+            None,
+        )
+    };
     Ok(InstanceIdentity {
         project: a.project,
         name: a.name,
@@ -122,6 +218,7 @@ fn parse_instance(bytes: &[u8]) -> Result<InstanceIdentity, SourceError> {
         create_time: a.create_time,
         database_version: a.database_version,
         private_ip,
+        primary_ip,
     })
 }
 fn api_args(project: &str, name: &str) -> Vec<String> {
@@ -147,6 +244,18 @@ pub(super) async fn instance(
     t: &AccessToken,
     cancel: &CancellationToken,
 ) -> Result<InstanceIdentity, SourceError> {
+    instance_for(c, t, None, cancel).await
+}
+
+async fn instance_for(
+    c: &RequestedCase,
+    t: &AccessToken,
+    public: Option<&C3PublicConnectorBinding>,
+    cancel: &CancellationToken,
+) -> Result<InstanceIdentity, SourceError> {
+    if public.is_some_and(|binding| !binding.matches_case(c)) {
+        return Err(SourceError::ContextUnverified);
+    }
     let project = &c.address.target.placement.account_id;
     let prefix = format!("projects/{project}/instances/");
     let name = c
@@ -171,7 +280,7 @@ pub(super) async fn instance(
         cancel,
     )
     .await?;
-    parse_instance(&bytes)
+    parse_instance(&bytes, public)
 }
 #[cfg(unix)]
 struct WorkDirectory(PathBuf);
@@ -226,15 +335,18 @@ fn version_matches(bytes: &[u8]) -> bool {
     })
 }
 
-fn proxy_args(connection: &str, dir: &Path) -> Vec<String> {
-    vec![
+fn proxy_args(connection: &str, dir: &Path, public: bool) -> Vec<String> {
+    let mut args = vec![
         "--auto-iam-authn".into(),
-        "--private-ip".into(),
         "--lazy-refresh".into(),
         "--max-connections=1".into(),
         "--quiet".into(),
         format!("{connection}?unix-socket-path={}", dir.display()),
-    ]
+    ];
+    if !public {
+        args.insert(1, "--private-ip".into());
+    }
+    args
 }
 fn bound_proxy_args(
     connection: &str,
@@ -242,8 +354,9 @@ fn bound_proxy_args(
     i: &IssuedObservation,
     c: &RequestedCase,
     audit_enabled: bool,
+    public: bool,
 ) -> Vec<String> {
-    let mut args = proxy_args(connection, dir);
+    let mut args = proxy_args(connection, dir, public);
     if audit_enabled {
         args.push(format!("--user-agent={}", super::denial::marker(i, c)));
     }
@@ -287,6 +400,11 @@ pub(super) async fn observe(
     cancel: &CancellationToken,
 ) -> Result<PgObservation, SourceError> {
     config.validate()?;
+    let public = config.c3_public_connector.as_ref();
+    if public.is_some_and(|binding| !binding.matches_case(c) || !binding.matches_endpoint(endpoint))
+    {
+        return Err(SourceError::ContextUnverified);
+    }
     if c.address.route.kind != RouteKind::NativeConnector
         || c.address.target.placement.kind != PlacementKind::GcpCloudSql
         || c.address.target.engine_binding.family != EngineFamily::PostgreSql
@@ -338,12 +456,15 @@ pub(super) async fn observe(
         )
         .await?;
         observation.stage = PgStage::InstanceMetadata;
-        let before = instance(c, &api, cancel).await?;
+        let before = instance_for(c, &api, public, cancel).await?;
         observation.instance_before = Some(before.clone());
-        if !before.matches(c) || before.private_ip != endpoint.ip {
+        if !before.matches(c) || before.selected_ip() != Some(endpoint.ip) {
             // This case is unconfirmed; earlier independent Allowed samples
             // remain available rather than being discarded as source failures.
             return Err(SourceError::Invalid);
+        }
+        if public.is_some() {
+            read_connector_settings(&before, public, &api, cancel).await?;
         }
         observation.stage = PgStage::ProxyStartup;
         let dir = WorkDirectory::create(i, index)?;
@@ -353,6 +474,7 @@ pub(super) async fn observe(
             i,
             c,
             config.collect_connect_denial_audit,
+            public.is_some(),
         );
         let attempt_start = crate::domain::now();
         let child = proxy_command(&args, &api, &login)
@@ -407,7 +529,7 @@ pub(super) async fn observe(
         drop(dir);
         // Keep connection success if a later read fails. Target assurance needs
         // both independent authenticated reads; pg_stat_ssl cannot replace them.
-        observation.instance_after = instance(c, &api, cancel).await.ok();
+        observation.instance_after = instance_for(c, &api, public, cancel).await.ok();
         if config.collect_connect_denial_audit
             && !observation.connected
             && observation.stage == PgStage::Connect
@@ -585,6 +707,7 @@ mod tests {
         let args = proxy_args(
             "project:asia-northeast1:instance",
             Path::new("/run/private"),
+            false,
         );
         assert!(!args.join(" ").contains(secret));
         assert!(
@@ -625,10 +748,10 @@ mod tests {
         let connection = "project:asia-northeast1:instance";
         let dir = Path::new("/run/private");
         assert_eq!(
-            bound_proxy_args(connection, dir, &i, &c, false),
-            proxy_args(connection, dir)
+            bound_proxy_args(connection, dir, &i, &c, false, false),
+            proxy_args(connection, dir, false)
         );
-        let args = bound_proxy_args(connection, dir, &i, &c, true);
+        let args = bound_proxy_args(connection, dir, &i, &c, true, false);
         assert_eq!(
             args.last().unwrap(),
             &format!("--user-agent={}", super::super::denial::marker(&i, &c))
@@ -636,7 +759,10 @@ mod tests {
         assert!(!args.join(" ").contains(&i.request.nonce));
         let mut other = c.clone();
         other.id = "other-case".into();
-        assert_ne!(args, bound_proxy_args(connection, dir, &i, &other, true));
+        assert_ne!(
+            args,
+            bound_proxy_args(connection, dir, &i, &other, true, false)
+        );
         assert!(
             !args
                 .iter()
@@ -647,8 +773,8 @@ mod tests {
     fn api_selection_requires_one_private_ip_and_duplicate_known_fields_are_rejected() {
         let bytes=br#"{"project":"p","name":"i","region":"r","connectionName":"p:r:i","createTime":"2026-01-01T00:00:00Z","databaseVersion":"POSTGRES_16","ipAddresses":[{"type":"PRIVATE","ipAddress":"10.0.0.1"}],"unknownProviderField":"ignored"}"#;
         assert_eq!(
-            parse_instance(bytes).unwrap().private_ip,
-            "10.0.0.1".parse::<std::net::IpAddr>().unwrap()
+            parse_instance(bytes, None).unwrap().private_ip,
+            Some("10.0.0.1".parse::<std::net::IpAddr>().unwrap())
         );
         let text = std::str::from_utf8(bytes).unwrap();
         assert!(
@@ -657,11 +783,12 @@ mod tests {
                     "\"project\":\"p\"",
                     "\"project\":\"p\",\"project\":\"other\""
                 )
-                .as_bytes()
+                .as_bytes(),
+                None,
             )
             .is_err()
         );
-        assert!(parse_instance(text.replace("PRIVATE", "PRIMARY").as_bytes()).is_err());
+        assert!(parse_instance(text.replace("PRIVATE", "PRIMARY").as_bytes(), None).is_err());
     }
 }
 
@@ -919,18 +1046,27 @@ mod version_tests {
     }
 }
 
-const RUNTIME_API_SCOPE: &str = "https://www.googleapis.com/auth/cloud-platform";
-const RUNTIME_LOGIN_SCOPE: &str = "https://www.googleapis.com/auth/sqlservice.login";
-
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RuntimeConnectSettings {
     region: String,
     database_version: String,
     server_ca_mode: String,
+    #[serde(default)]
     dns_name: String,
     server_ca_cert: RuntimeCertificate,
     ip_addresses: Vec<ApiIp>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PublicConnectIdentity {
+    #[serde(default)]
+    dns_names: Vec<ApiDnsName>,
+    #[serde(default)]
+    connection_name: String,
+    #[serde(default)]
+    psc_enabled: bool,
 }
 
 #[derive(Deserialize)]
@@ -941,17 +1077,42 @@ struct RuntimeCertificate {
 fn connector_settings(
     bytes: &[u8],
     instance: &InstanceIdentity,
+    public: Option<&C3PublicConnectorBinding>,
 ) -> Result<RuntimeConnectSettings, SourceError> {
-    let settings: RuntimeConnectSettings =
+    let mut settings: RuntimeConnectSettings =
         serde_json::from_slice(bytes).map_err(|_| SourceError::Invalid)?;
-    let mut private = settings
-        .ip_addresses
-        .iter()
-        .filter(|a| a.r#type == "PRIVATE");
-    if settings.region != instance.region
-        || settings.database_version != instance.database_version
-        || private.next().and_then(|a| a.ip_address.parse().ok()) != Some(instance.private_ip)
-        || private.next().is_some()
+    if settings.region != instance.region || settings.database_version != instance.database_version
+    {
+        return Err(SourceError::ContextUnverified);
+    }
+    if let Some(binding) = public {
+        let network: PublicConnectIdentity =
+            serde_json::from_slice(bytes).map_err(|_| SourceError::Invalid)?;
+        if instance.selected_ip() != Some(IpAddr::V4(binding.target_public_ip))
+            || instance.primary_ip != Some(binding.target_public_ip)
+            || (!network.connection_name.is_empty()
+                && network.connection_name != instance.connection_name)
+            || network.psc_enabled
+            || settings.server_ca_mode != "GOOGLE_MANAGED_CAS_CA"
+            || settings.server_ca_cert.cert.is_empty()
+            || !public_api_ip_matches(&settings.ip_addresses, binding.target_public_ip)
+            || !public_dns_matches(
+                &network.dns_names,
+                &settings.dns_name,
+                &binding.tls_hostname,
+            )
+        {
+            return Err(SourceError::ContextUnverified);
+        }
+        // The API can present an absolute DNS name. Rustls uses the same
+        // registered hostname for SNI and certificate verification.
+        settings.dns_name = binding
+            .tls_hostname
+            .strip_suffix('.')
+            .unwrap_or(&binding.tls_hostname)
+            .to_owned();
+    } else if instance.private_ip.is_none()
+        || selected_api_ip(&settings.ip_addresses, "PRIVATE") != instance.private_ip
     {
         return Err(SourceError::ContextUnverified);
     }
@@ -965,6 +1126,29 @@ fn connector_settings(
         return Err(SourceError::Unsupported);
     }
     Ok(settings)
+}
+
+async fn read_connector_settings(
+    instance: &InstanceIdentity,
+    public: Option<&C3PublicConnectorBinding>,
+    api: &AccessToken,
+    cancel: &CancellationToken,
+) -> Result<RuntimeConnectSettings, SourceError> {
+    let mut args = api_args(&instance.project, &instance.name);
+    args.last_mut()
+        .ok_or(SourceError::Invalid)?
+        .push_str("/connectSettings");
+    let header = format!("Authorization: Bearer {}\n", api.access_token);
+    let bytes = process::run(
+        Path::new("/usr/bin/curl"),
+        &args,
+        header.as_bytes(),
+        65536,
+        5,
+        cancel,
+    )
+    .await?;
+    connector_settings(&bytes, instance, public)
 }
 
 fn cert_config(
@@ -989,7 +1173,9 @@ pub(crate) async fn bootstrap_runtime_connector(
     issued: &IssuedObservation,
     case: &RequestedCase,
     rsa_key_pkcs8: &[u8],
+    public: Option<&C3PublicConnectorBinding>,
     cancel: &CancellationToken,
+    identity_failure: impl FnMut(IdentityVerificationFailure),
 ) -> Result<crate::binding::gcp_connector_witness::NativeConnectorBootstrap, SourceError> {
     use base64::{Engine, engine::general_purpose::STANDARD};
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, pem::PemObject};
@@ -1006,6 +1192,9 @@ pub(crate) async fn bootstrap_runtime_connector(
     let context = crate::core::runtime_binding::RuntimeCaptureContext::for_case(issued, case)
         .map_err(|_| SourceError::Invalid)?;
     validated_profile(&issued.snapshot)?;
+    if public.is_some_and(|binding| !binding.matches_case(case)) {
+        return Err(SourceError::ContextUnverified);
+    }
     let source = issued.snapshot.gce().ok_or(SourceError::Unsupported)?;
     let vm = &source.native_identity;
     if context.address.route.kind != RouteKind::NativeConnector
@@ -1036,10 +1225,10 @@ pub(crate) async fn bootstrap_runtime_connector(
     // the source provenance. No SDK/ADC or caller-supplied token fallback.
     let keys = super::jwt::GoogleSigningKeys::fetch(cancel).await?;
     let jwt = collector::metadata_identity(&super::jwt::audience(issued)?, cancel).await?;
-    let identity = keys.verify(&jwt, issued, crate::domain::now())?;
+    let identity = keys.verify_traced(&jwt, issued, crate::domain::now(), identity_failure)?;
     let api = token(issued, RUNTIME_API_SCOPE, cancel).await?;
     let login = token(issued, RUNTIME_LOGIN_SCOPE, cancel).await?;
-    let before = instance(case, &api, cancel).await?;
+    let before = instance_for(case, &api, public, cancel).await?;
     if !before.matches(case) {
         return Err(SourceError::ContextUnverified);
     }
@@ -1047,21 +1236,7 @@ pub(crate) async fn bootstrap_runtime_connector(
         "https://sqladmin.googleapis.com/sql/v1beta4/projects/{}/instances/{}",
         before.project, before.name
     );
-    let mut args = api_args(&before.project, &before.name);
-    *args.last_mut().ok_or(SourceError::Invalid)? = format!("{origin}/connectSettings");
-    let header = format!("Authorization: Bearer {}\n", api.access_token);
-    let settings = connector_settings(
-        &process::run(
-            Path::new("/usr/bin/curl"),
-            &args,
-            header.as_bytes(),
-            65536,
-            5,
-            cancel,
-        )
-        .await?,
-        &before,
-    )?;
+    let settings = read_connector_settings(&before, public, &api, cancel).await?;
     let server_ca = CertificateDer::pem_slice_iter(settings.server_ca_cert.cert.as_bytes())
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| SourceError::Invalid)?;
@@ -1106,7 +1281,7 @@ pub(crate) async fn bootstrap_runtime_connector(
         .map_err(|_| SourceError::Invalid)?;
     if client_certificate.is_empty()
         || client_certificate.len() > 8
-        || instance(case, &api, cancel).await? != before
+        || instance_for(case, &api, public, cancel).await? != before
     {
         return Err(SourceError::ContextUnverified);
     }
@@ -1118,20 +1293,12 @@ pub(crate) async fn bootstrap_runtime_connector(
     if crate::domain::now() >= valid_until {
         return Err(SourceError::RequestExpired);
     }
-    // Exclude the config digest, since the binding digest is stored in config.
-    let binding = serde_json::to_vec(&(
-        "k11-gcp-metadata-credentials-v1",
-        issued.snapshot.registration_id(),
-        issued.snapshot.trust_epoch(),
-        vm,
-        RUNTIME_API_SCOPE,
-        RUNTIME_LOGIN_SCOPE,
-        &case.address.target.native_ref,
-    ))
-    .map_err(|_| SourceError::Invalid)?;
     Ok(
         crate::binding::gcp_connector_witness::NativeConnectorBootstrap {
-            peer: std::net::SocketAddr::new(before.private_ip, 3307),
+            peer: std::net::SocketAddr::new(
+                before.selected_ip().ok_or(SourceError::ContextUnverified)?,
+                3307,
+            ),
             server_name: settings.dns_name,
             server_ca,
             client_certificate,
@@ -1142,7 +1309,10 @@ pub(crate) async fn bootstrap_runtime_connector(
                 &before.create_time,
             ),
             native_iam_principal: vm.service_account.clone(),
-            credential_binding_digest: crate::config::hash_bytes(&binding),
+            credential_binding_digest: runtime_credential_binding_digest(
+                source,
+                &case.address.target.native_ref,
+            )?,
             valid_until,
         },
     )
@@ -1151,6 +1321,285 @@ pub(crate) async fn bootstrap_runtime_connector(
 #[cfg(test)]
 mod runtime_bootstrap_tests {
     use super::*;
+    use crate::core::source::SourcePurpose;
+    use serde_json::{Value, json};
+
+    fn public_fixture() -> (IssuedObservation, CollectorConfig, C3PublicConnectorBinding) {
+        let (mut issued, case, _) = super::super::postgres::tests::sample();
+        let (_, mut config) = super::super::testsupport::fixture();
+        let binding = C3PublicConnectorBinding {
+            purpose: SourcePurpose::Application,
+            target_id: case.address.target_id.clone(),
+            native_id: case.address.target.native_ref.native_id.clone(),
+            generation: case
+                .address
+                .target
+                .native_ref
+                .generation_fingerprint
+                .clone()
+                .unwrap(),
+            database: case.address.target.engine_binding.database.clone(),
+            grant_id: case.address.grant_id.clone(),
+            subject_id: case.address.subject_id.clone(),
+            route_id: case.address.route.id.clone(),
+            target_public_ip: "34.84.12.2".parse().unwrap(),
+            tls_hostname: case.endpoint.clone(),
+        };
+        config.schema_version = 2;
+        config.endpoints[0].generation_digest = binding.generation.clone();
+        config.endpoints[0].ip = IpAddr::V4(binding.target_public_ip);
+        config.postgres = Some(PostgresCollectorConfig {
+            proxy_sha256: "f".repeat(64),
+            collect_connect_denial_audit: false,
+            collect_iam_inventory: false,
+            c3_public_connector: Some(binding.clone()),
+        });
+        issued.snapshot.gce_mut().unwrap().collector_config_digest =
+            crate::config::hash_bytes(&serde_json::to_vec(&config).unwrap());
+        issued.request.source.revision_digest = issued.snapshot.revision_digest().unwrap();
+        issued.request.cases[0].address.source = issued.request.source.snapshot_ref();
+        (issued, config, binding)
+    }
+
+    fn api_dns(binding: &C3PublicConnectorBinding) -> Value {
+        json!([{"name":format!("{}.", binding.tls_hostname), "connectionType":"PUBLIC", "dnsScope":"INSTANCE"}])
+    }
+
+    fn api_public_instance(case: &RequestedCase, binding: &C3PublicConnectorBinding) -> Value {
+        let target = &case.address.target;
+        let project = &target.placement.account_id;
+        let region = &target.placement.region;
+        json!({
+            "project": project, "name": "billing-postgres", "region": region,
+            "connectionName": format!("{project}:{region}:billing-postgres"),
+            "createTime": "2026-01-01T00:00:00Z", "databaseVersion": "POSTGRES_16",
+            "ipAddresses": [{"type":"PRIMARY", "ipAddress":binding.target_public_ip}],
+            "dnsNames": api_dns(binding),
+            "settings":{"ipConfiguration":{"ipv4Enabled":true,"serverCaMode":"GOOGLE_MANAGED_CAS_CA"}},
+        })
+    }
+
+    #[test]
+    fn public_profile_requires_exact_app_and_recovery_scopes() {
+        let (mut issued, mut config, mut binding) = public_fixture();
+        assert!(config.validate_request(&issued).is_ok());
+        let case = &mut issued.request.cases[0];
+        case.kind = FixedObservationCase::RuntimeBinding;
+        case.address.effect = EffectKindV2::RuntimeBinding;
+        assert!(binding.matches_case(case));
+        assert!(config.validate_request(&issued).is_ok());
+        let mut other = issued.clone();
+        other.request.cases[0].address.route.id = "another-connector".into();
+        assert!(config.validate_request(&other).is_err());
+        let mut other = config.clone();
+        other.endpoints[0].ip = "34.84.12.3".parse().unwrap();
+        assert!(other.validate_request(&issued).is_err());
+        let mut other = config.clone();
+        other
+            .postgres
+            .as_mut()
+            .unwrap()
+            .collect_connect_denial_audit = true;
+        assert!(other.validate_request(&issued).is_err());
+
+        let case = &mut issued.request.cases[0];
+        case.purpose = SourcePurpose::Recovery;
+        case.kind = FixedObservationCase::TargetHealth;
+        case.address.effect = EffectKindV2::NewConnections;
+        assert!(!binding.matches_case(case));
+        binding.purpose = SourcePurpose::Recovery;
+        assert!(binding.matches_case(case));
+        config.postgres.as_mut().unwrap().c3_public_connector = Some(binding.clone());
+        issued.request.source.allowed_uses[0].purpose = SourcePurpose::Recovery;
+        issued.snapshot.gce_mut().unwrap().collector_config_digest =
+            crate::config::hash_bytes(&serde_json::to_vec(&config).unwrap());
+        issued.request.source.revision_digest = issued.snapshot.revision_digest().unwrap();
+        issued.request.cases[0].address.source = issued.request.source.snapshot_ref();
+        assert!(config.validate_request(&issued).is_ok());
+        issued.request.cases[0].kind = FixedObservationCase::NewConnection;
+        assert!(config.validate_request(&issued).is_err());
+    }
+
+    #[test]
+    fn public_instance_and_connect_settings_require_the_registered_primary_and_dns() {
+        let (issued, _, binding) = public_fixture();
+        let case = &issued.request.cases[0];
+        let sample = api_public_instance(case, &binding);
+        let bytes = serde_json::to_vec(&sample).unwrap();
+        let instance = parse_instance(&bytes, Some(&binding)).unwrap();
+        assert!(instance.matches(case));
+        assert_eq!(
+            instance.selected_ip(),
+            Some(IpAddr::V4(binding.target_public_ip))
+        );
+        assert!(parse_instance(&bytes, None).is_err());
+        let wire = serde_json::to_value(&instance).unwrap();
+        assert_eq!(wire["primary_ip"], json!(binding.target_public_ip));
+        assert!(wire.get("private_ip").is_none());
+        let mut replacement = sample.clone();
+        replacement["createTime"] = json!("2026-01-02T00:00:00Z");
+        assert!(
+            !parse_instance(&serde_json::to_vec(&replacement).unwrap(), Some(&binding))
+                .unwrap()
+                .matches(case)
+        );
+        for (path, value) in [
+            ("/ipAddresses/0/ipAddress", json!("34.84.12.3")),
+            ("/ipAddresses/0/ipAddress", json!("2001:db8::1")),
+            ("/ipAddresses/0/type", json!("PRIVATE")),
+            ("/settings/ipConfiguration/ipv4Enabled", json!(false)),
+            (
+                "/settings/ipConfiguration/serverCaMode",
+                json!("GOOGLE_MANAGED_INTERNAL_CA"),
+            ),
+            (
+                "/dnsNames/0/connectionType",
+                json!("PRIVATE_SERVICE_CONNECT"),
+            ),
+            ("/dnsNames/0/dnsScope", json!("CLUSTER")),
+            ("/dnsNames/0/name", json!("wrong.example.invalid")),
+        ] {
+            let mut wrong = sample.clone();
+            *wrong.pointer_mut(path).unwrap() = value;
+            assert!(
+                parse_instance(&serde_json::to_vec(&wrong).unwrap(), Some(&binding)).is_err(),
+                "{path}"
+            );
+        }
+        for (field, value) in [
+            ("privateNetwork", json!("projects/p/global/networks/net")),
+            ("pscConfig", json!({"pscEnabled":true})),
+        ] {
+            let mut wrong = sample.clone();
+            wrong["settings"]["ipConfiguration"][field] = value;
+            assert!(
+                parse_instance(&serde_json::to_vec(&wrong).unwrap(), Some(&binding)).is_err(),
+                "{field}"
+            );
+        }
+        for (kind, ip) in [("PRIMARY", "34.84.12.2"), ("PRIVATE", "10.0.0.1")] {
+            let mut wrong = sample.clone();
+            wrong["ipAddresses"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"type":kind, "ipAddress":ip}));
+            assert!(
+                parse_instance(&serde_json::to_vec(&wrong).unwrap(), Some(&binding)).is_err(),
+                "{kind}"
+            );
+        }
+
+        let settings = json!({
+            "region": instance.region, "databaseVersion": instance.database_version,
+            "connectionName": instance.connection_name, "serverCaMode": "GOOGLE_MANAGED_CAS_CA",
+            "serverCaCert": {"cert":"fixture"},
+            "ipAddresses": sample["ipAddresses"], "dnsNames": api_dns(&binding),
+        });
+        let connected = connector_settings(
+            &serde_json::to_vec(&settings).unwrap(),
+            &instance,
+            Some(&binding),
+        )
+        .unwrap();
+        assert_eq!(connected.dns_name, binding.tls_hostname);
+        assert!(
+            connector_settings(&serde_json::to_vec(&settings).unwrap(), &instance, None).is_err()
+        );
+        for (field, value) in [
+            ("connectionName", json!("other:asia-northeast1:other")),
+            ("pscEnabled", json!(true)),
+            ("serverCaMode", json!("CUSTOMER_MANAGED_CAS_CA")),
+            (
+                "ipAddresses",
+                json!([{"type":"PRIVATE","ipAddress":"10.0.0.1"}]),
+            ),
+            ("dnsName", json!("wrong.example.invalid")),
+            ("dnsNames", json!([])),
+        ] {
+            let mut wrong = settings.clone();
+            wrong[field] = value;
+            assert!(
+                connector_settings(
+                    &serde_json::to_vec(&wrong).unwrap(),
+                    &instance,
+                    Some(&binding)
+                )
+                .is_err(),
+                "{field}"
+            );
+        }
+
+        let dir = Path::new("/run/veil-c3");
+        let private = proxy_args(&instance.connection_name, dir, false);
+        let public = proxy_args(&instance.connection_name, dir, true);
+        assert_eq!(
+            public,
+            private
+                .into_iter()
+                .filter(|a| a != "--private-ip")
+                .collect::<Vec<_>>()
+        );
+        assert!(public.iter().any(|a| a == "--auto-iam-authn"));
+    }
+
+    #[test]
+    fn legacy_private_instance_evidence_preserves_serialized_bytes() {
+        let legacy = br#"{"project":"p","name":"i","region":"r","connection_name":"p:r:i","create_time":"2026-01-01T00:00:00Z","database_version":"POSTGRES_16","private_ip":"10.0.0.1"}"#;
+        let instance: InstanceIdentity = serde_json::from_slice(legacy).unwrap();
+        assert_eq!(serde_json::to_vec(&instance).unwrap(), legacy);
+    }
+
+    #[test]
+    fn public_fresh_connection_requires_both_primary_reads_for_each_control() {
+        use crate::core::state::StateValue;
+        let (mut issued, _, binding) = public_fixture();
+        let (_, _, mut diagnostic) = super::super::postgres::tests::sample();
+        let app = &issued.request.cases[0];
+        let instance = parse_instance(
+            &serde_json::to_vec(&api_public_instance(app, &binding)).unwrap(),
+            Some(&binding),
+        )
+        .unwrap();
+        let observation = diagnostic.postgres.as_mut().unwrap();
+        observation.instance_before = Some(instance.clone());
+        observation.instance_after = Some(instance);
+        for (purpose, kind) in [
+            (
+                SourcePurpose::Application,
+                FixedObservationCase::NewConnection,
+            ),
+            (SourcePurpose::Recovery, FixedObservationCase::TargetHealth),
+        ] {
+            let case = &mut issued.request.cases[0];
+            case.purpose = purpose;
+            case.kind = kind;
+            let case = &issued.request.cases[0];
+            let (claim, assurance) = normalize(&issued, case, &diagnostic, "proof").unwrap();
+            assert_eq!(claim.observed, StateValue::Allowed);
+            assert!(matches!(
+                assurance.coverage.completeness,
+                Assurance::Verified { .. }
+            ));
+            let mut mismatched = diagnostic.clone();
+            mismatched
+                .postgres
+                .as_mut()
+                .unwrap()
+                .instance_after
+                .as_mut()
+                .unwrap()
+                .primary_ip = Some("34.84.12.3".parse().unwrap());
+            let (_, assurance) = normalize(&issued, case, &mismatched, "proof").unwrap();
+            assert!(matches!(
+                assurance.coverage.target,
+                Assurance::Unconfirmed { .. }
+            ));
+            assert!(matches!(
+                assurance.coverage.completeness,
+                Assurance::Unconfirmed { .. }
+            ));
+        }
+    }
 
     #[test]
     fn runtime_connect_settings_accept_only_same_private_instance_and_verified_dns_profile() {
@@ -1161,7 +1610,8 @@ mod runtime_bootstrap_tests {
             connection_name: "sample-project:asia-northeast1:billing".into(),
             create_time: "2026-10-01T00:00:00Z".into(),
             database_version: "POSTGRES_16".into(),
-            private_ip: "10.0.0.2".parse().unwrap(),
+            private_ip: Some("10.0.0.2".parse().unwrap()),
+            primary_ip: None,
         };
         let sample = serde_json::json!({
             "region": "asia-northeast1", "databaseVersion": "POSTGRES_16",
@@ -1169,7 +1619,7 @@ mod runtime_bootstrap_tests {
             "serverCaCert": {"cert":"fixture"},
             "ipAddresses": [{"type":"PRIVATE","ipAddress":"10.0.0.2"}],
         });
-        assert!(connector_settings(&serde_json::to_vec(&sample).unwrap(), &instance).is_ok());
+        assert!(connector_settings(&serde_json::to_vec(&sample).unwrap(), &instance, None).is_ok());
         for (field, value) in [
             ("region", serde_json::json!("us-central1")),
             ("databaseVersion", serde_json::json!("MYSQL_8_0")),
@@ -1185,7 +1635,9 @@ mod runtime_bootstrap_tests {
         ] {
             let mut wrong = sample.clone();
             wrong[field] = value;
-            assert!(connector_settings(&serde_json::to_vec(&wrong).unwrap(), &instance).is_err());
+            assert!(
+                connector_settings(&serde_json::to_vec(&wrong).unwrap(), &instance, None).is_err()
+            );
         }
     }
 }
@@ -1193,13 +1645,14 @@ mod runtime_bootstrap_tests {
 pub(crate) async fn recheck_runtime_connector(
     issued: &IssuedObservation,
     case: &RequestedCase,
+    public: Option<&C3PublicConnectorBinding>,
     cancel: &CancellationToken,
 ) -> Result<(), SourceError> {
     if !cfg!(target_os = "linux") {
         return Err(SourceError::Unsupported);
     }
     let api = token(issued, RUNTIME_API_SCOPE, cancel).await?;
-    let native = instance(case, &api, cancel).await?;
+    let native = instance_for(case, &api, public, cancel).await?;
     if !native.matches(case) {
         return Err(SourceError::ContextUnverified);
     }

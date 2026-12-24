@@ -170,8 +170,8 @@ pub(crate) fn plan(args: ObservePlanArgs) -> Result<i32, GuardError> {
         return Err(AdmissionError::Integrity.into());
     }
     enum Config {
-        Gce(CollectorConfig),
-        Aws(source::aws_host::AwsCollectorConfig),
+        Gce(Box<CollectorConfig>),
+        Aws(Box<source::aws_host::AwsCollectorConfig>),
     }
     let config = match &snapshot {
         RegisteredSourceSnapshot::Gce(_) => {

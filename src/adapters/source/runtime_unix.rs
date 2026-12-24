@@ -1007,10 +1007,10 @@ fn native_observer_correlates_distinct_uid_socket_peers() {
         }
     }
     impl Worker {
-        fn start(code: &str, path: &std::path::Path, uid: u32) -> Self {
+        fn start(bin: &std::path::Path, role: &str, path: &std::path::Path, uid: u32) -> Self {
             Self(
-                Command::new("/usr/bin/python3")
-                    .args(["-I", "-u", "-c", code])
+                Command::new(bin)
+                    .args([role])
                     .arg(path)
                     .uid(uid)
                     .gid(61000)
@@ -1053,21 +1053,54 @@ fn native_observer_correlates_distinct_uid_socket_peers() {
         std::path::Path::new("/sys/module/unix_diag").is_dir(),
         "unix_diag must be loaded before the test"
     );
+    let worker_dir = tempfile::tempdir().unwrap();
+    let worker_src = worker_dir.path().join("peer_worker.rs");
+    let worker_bin = worker_dir.path().join("peer_worker");
+    std::fs::write(
+        &worker_src,
+        r#"use std::{env, io::{Read, Write}, os::{fd::AsRawFd, unix::{fs::PermissionsExt, net::{UnixListener, UnixStream}}}};
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    let role = &args[1];
+    let path = &args[2];
+    if role == "server" {
+        let l = UnixListener::bind(path).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660)).unwrap();
+        println!("ready");
+        std::io::stdout().flush().unwrap();
+        let (s, _) = l.accept().unwrap();
+        println!("{}", s.as_raw_fd());
+        std::io::stdout().flush().unwrap();
+        let mut b = [0u8; 1];
+        let _ = std::io::stdin().read(&mut b);
+    } else {
+        let s = UnixStream::connect(path).unwrap();
+        println!("{}", s.as_raw_fd());
+        std::io::stdout().flush().unwrap();
+        let mut b = [0u8; 1];
+        let _ = std::io::stdin().read(&mut b);
+    }
+}"#,
+    )
+    .unwrap();
+    assert!(
+        Command::new("rustc")
+            .args(["--edition=2024", "-o"])
+            .arg(&worker_bin)
+            .arg(&worker_src)
+            .status()
+            .unwrap()
+            .success()
+    );
+    std::fs::set_permissions(&worker_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(worker_dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
     let dir = tempfile::tempdir().unwrap();
     std::os::unix::fs::chown(dir.path(), Some(61001), Some(61000)).unwrap();
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o750)).unwrap();
     let socket = dir.path().join("peer.sock");
-    let mut connector = Worker::start(
-        "import os,socket,sys\ns=socket.socket(socket.AF_UNIX);s.bind(sys.argv[1]);os.chmod(sys.argv[1],0o660);s.listen();print('ready');c,_=s.accept();print(c.fileno());sys.stdin.buffer.read(1)",
-        &socket,
-        61001,
-    );
+    let mut connector = Worker::start(&worker_bin, "server", &socket, 61001);
     assert_eq!(connector.read(), "ready");
-    let mut app = Worker::start(
-        "import socket,sys\ns=socket.socket(socket.AF_UNIX);s.connect(sys.argv[1]);print(s.fileno());sys.stdin.buffer.read(1)",
-        &socket,
-        61002,
-    );
+    let mut app = Worker::start(&worker_bin, "client", &socket, 61002);
     let app_fd = app.read().parse().unwrap();
     let connector_fd = connector.read().parse().unwrap();
     let metadata = std::fs::symlink_metadata(&socket).unwrap();

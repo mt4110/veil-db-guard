@@ -12,6 +12,8 @@ pub enum SourceBoundaryKind {
     GceHostNetwork,
     AwsHostNetwork,
     SelfManagedHostNetwork,
+    /// Dedicated network-none PostgreSQL lab; never a host-network source.
+    LocalIsolatedPostgresNetwork,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -182,9 +184,36 @@ pub struct GceVmIdentity {
     pub project_number: String,
     pub zone: String,
     pub instance_id: String,
+    /// Creation time from the Compute Engine management API.
     pub created_at_unix: u64,
     pub service_account: String,
     pub service_account_id: String,
+    /// Creation time attested by a signed GCE VM identity token at enrollment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jwt_created_at_unix: Option<u64>,
+}
+
+impl GceVmIdentity {
+    pub(crate) fn validate(&self) -> Result<(), PolicyError> {
+        let numeric =
+            |v: &str| !v.is_empty() && v.len() <= 32 && v.bytes().all(|b| b.is_ascii_digit());
+        if !valid_id(&self.project_id)
+            || !valid_id(&self.zone)
+            || !numeric(&self.project_number)
+            || !numeric(&self.instance_id)
+            || !numeric(&self.service_account_id)
+            || self.created_at_unix == 0
+            || self.jwt_created_at_unix == Some(0)
+            || self.service_account.len() > 254
+            || !self
+                .service_account
+                .strip_suffix(&format!("@{}.iam.gserviceaccount.com", self.project_id))
+                .is_some_and(valid_id)
+        {
+            return Err(PolicyError::Invalid);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -227,25 +256,13 @@ pub enum SourceCredentialKind {
 
 impl SourceRegistrationSnapshot {
     pub fn validate(&self) -> Result<(), PolicyError> {
-        let vm = &self.native_identity;
-        let numeric =
-            |v: &str| !v.is_empty() && v.len() <= 32 && v.bytes().all(|b| b.is_ascii_digit());
+        self.native_identity.validate()?;
         if !matches!(self.schema_version, 1 | 2)
-            || (self.schema_version == 1 && self.gce_host.is_some())
+            || (self.schema_version == 1
+                && (self.gce_host.is_some() || self.native_identity.jwt_created_at_unix.is_some()))
             || (self.schema_version == 2 && self.gce_host.is_none())
             || self.trust_epoch == 0
             || !valid_id(&self.registration_id)
-            || !valid_id(&vm.project_id)
-            || !valid_id(&vm.zone)
-            || !numeric(&vm.project_number)
-            || !numeric(&vm.instance_id)
-            || !numeric(&vm.service_account_id)
-            || vm.created_at_unix == 0
-            || vm.service_account.len() > 254
-            || !vm
-                .service_account
-                .strip_suffix(&format!("@{}.iam.gserviceaccount.com", vm.project_id))
-                .is_some_and(valid_id)
             || !valid_id(&self.execution_user)
             || !valid_id(&self.credential_reference)
             || [

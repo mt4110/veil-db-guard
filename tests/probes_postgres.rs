@@ -90,6 +90,11 @@ impl Lab {
                 "local fixture certificate generation failed"
             );
         };
+        fs::write(
+            lab.root.join("ca.cnf"),
+            "[req]\ndistinguished_name = dn\nx509_extensions = v3_ca\n[dn]\n[v3_ca]\nbasicConstraints = critical,CA:TRUE\n",
+        )
+        .unwrap();
         openssl(&[
             "req",
             "-x509",
@@ -104,8 +109,8 @@ impl Lab {
             "1",
             "-subj",
             "/CN=VDG Local Test CA",
-            "-addext",
-            "basicConstraints=critical,CA:TRUE",
+            "-config",
+            "ca.cnf",
         ]);
         openssl(&[
             "req",

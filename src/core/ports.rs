@@ -5,6 +5,11 @@ use super::{change::PreparedChange, operation::*, owned_iam::OwnedIamDeltaReceip
 /// Local trusted storage, not portable attestation. admit must atomically bind
 /// one issued nonce to one digest, rechecking source trust and original expiry.
 pub trait EvidenceLedger {
+    /// Complete local request history for selecting a current C3 observation.
+    /// Unavailable readers cannot fall back to an older positive sample.
+    fn context_requests(&mut self, _operation_id: &str) -> Result<Vec<String>, AdmissionError> {
+        Err(AdmissionError::VerifierUnavailable)
+    }
     fn issued(&mut self, request_id: &str) -> Result<IssuedObservation, AdmissionError>;
     fn ensure_current(
         &mut self,

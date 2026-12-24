@@ -31,8 +31,168 @@ struct Fixture {
 fn write_json(path: &Path, value: &Value) {
     fs::write(path, serde_json::to_vec_pretty(value).unwrap()).unwrap();
 }
-fn script(path: &Path, source: &str) {
-    fs::write(path, source).unwrap();
+fn mock_bin() -> &'static Path {
+    use std::sync::OnceLock;
+    static BIN: OnceLock<PathBuf> = OnceLock::new();
+    BIN.get_or_init(|| {
+        let dir = tempfile::Builder::new()
+            .prefix("vdg-gcp-mock-")
+            .tempdir_in("/tmp")
+            .unwrap()
+            .keep();
+        let src = dir.join("mock.rs");
+        let bin = dir.join("mock");
+        fs::write(
+            &src,
+            r#"use std::{env, fs::{self, OpenOptions}, io::{Read, Write}, net::TcpListener, path::PathBuf, process, thread, time::Duration};
+fn append(path: &PathBuf, line: &str) {
+    let mut f = OpenOptions::new().create(true).append(true).open(path).unwrap();
+    writeln!(f, "{line}").unwrap();
+}
+fn json_str(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+fn run_gcloud(root: PathBuf, a: Vec<String>) {
+    assert!(a.iter().any(|x| x == "--project=vdg-fixture"));
+    for (k, _) in env::vars() {
+        assert!(!k.starts_with("PG") && !k.starts_with("CSQL_PROXY_"));
+    }
+    assert_eq!(env::var("CLOUDSDK_AUTH_DISABLE_SSL_VALIDATION").as_deref(), Ok("false"));
+    assert_eq!(env::var("CLOUDSDK_CORE_LOG_HTTP").as_deref(), Ok("false"));
+    assert_eq!(env::var("CLOUDSDK_CORE_LOG_HTTP_REDACT_TOKEN").as_deref(), Ok("true"));
+    assert_eq!(env::var("CLOUDSDK_CORE_DISABLE_FILE_LOGGING").as_deref(), Ok("true"));
+    assert_eq!(env::var("CLOUDSDK_API_ENDPOINT_OVERRIDES_SQL").as_deref(), Ok("https://sqladmin.googleapis.com/"));
+    let line = format!("[{}]", a.iter().map(|s| json_str(s)).collect::<Vec<_>>().join(","));
+    append(&root.join("commands.jsonl"), &line);
+    append(&root.join("pids"), &process::id().to_string());
+    let s = |i: usize| a.get(i).map(String::as_str).unwrap_or("");
+    match (s(0), s(1), s(2)) {
+        ("config", "list", _) => print!("{}", fs::read_to_string(root.join("properties.json")).unwrap()),
+        ("sql", "instances", "describe") => {
+            let count = fs::read_to_string(root.join("commands.jsonl")).unwrap().lines().filter(|l| l.contains("\"describe\"")).count();
+            if root.join("fail-after").exists() && count > 1 { process::exit(2); }
+            print!("{}", fs::read_to_string(root.join("instance.json")).unwrap());
+        }
+        ("projects", "get-iam-policy", _) => print!("{}", fs::read_to_string(root.join("policy.json")).unwrap()),
+        ("sql", "users", "list") => print!("{}", fs::read_to_string(root.join("users.json")).unwrap()),
+        ("sql", "generate-login-token", _) => {
+            assert!(a.iter().any(|x| x == "--instance=guarded-postgres"));
+            assert!(a.iter().any(|x| x.starts_with("--impersonate-service-account=")));
+            if root.join("hang-token").exists() {
+                if let Ok(mut child) = process::Command::new("/bin/sleep").arg("20").spawn() {
+                    append(&root.join("pids"), &child.id().to_string());
+                    let _ = child.wait();
+                }
+            }
+            println!("DUMMY_GCP_ACCESS_TOKEN_DO_NOT_PERSIST");
+        }
+        _ => process::exit(91),
+    }
+}
+fn run_proxy(root: PathBuf, a: Vec<String>) {
+    if a.iter().any(|x| x == "--version") {
+        println!("cloud-sql-proxy version 2.26.3+fixture");
+        return;
+    }
+    assert!(a.iter().any(|x| x == "--gcloud-auth") && !a.iter().any(|x| x == "--auto-iam-authn"));
+    assert!(a.iter().any(|x| x == "--address=127.0.0.1"));
+    assert_eq!(a.last().map(String::as_str), Some("vdg-fixture:asia-northeast1:guarded-postgres"));
+    for (k, _) in env::vars() {
+        assert!(!k.starts_with("CSQL_PROXY_") && !k.starts_with("PG"));
+    }
+    assert!(!a.iter().any(|x| x.contains("DUMMY_GCP_ACCESS_TOKEN")));
+    let port: u16 = a.iter().find_map(|x| x.strip_prefix("--port=")).unwrap().parse().unwrap();
+    let _listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+    append(&root.join("pids"), &process::id().to_string());
+    println!("{{\"message\":\"Listening on 127.0.0.1:{port}\"}}");
+    let _ = std::io::stdout().flush();
+    if a.iter().any(|x| x.contains("denied-connect-probe@")) {
+        let msg = if root.join("unknown-403").exists() { "403 quota unavailable" } else { "403 cloudsql.instances.connect permission denied" };
+        println!("{{\"message\":\"{msg}\"}}");
+        let _ = std::io::stdout().flush();
+    }
+    loop { thread::sleep(Duration::from_secs(1)); }
+}
+fn run_psql(root: PathBuf, a: Vec<String>) {
+    if a.iter().any(|x| x == "--version") {
+        println!("psql (PostgreSQL) 17.7");
+        return;
+    }
+    append(&root.join("pids"), &process::id().to_string());
+    assert!(a.iter().any(|x| x == "--no-psqlrc") && a.iter().any(|x| x == "--no-password") && a.iter().any(|x| x == "--file=-"));
+    assert!(!a.iter().any(|x| x.contains("DUMMY_GCP_ACCESS_TOKEN")));
+    assert_eq!(env::var("PGHOST").as_deref(), Ok("127.0.0.1"));
+    assert!(env::var("PGPORT").unwrap().parse::<u16>().unwrap() > 0);
+    assert_eq!(env::var("PGPASSWORD").as_deref(), Ok("DUMMY_GCP_ACCESS_TOKEN_DO_NOT_PERSIST"));
+    assert_eq!(env::var("PGSSLMODE").as_deref(), Ok("disable"));
+    assert_eq!(env::var("PGGSSENCMODE").as_deref(), Ok("disable"));
+    assert_eq!(env::var("PGSSLCERTMODE").as_deref(), Ok("disable"));
+    assert_eq!(env::var("PGPASSFILE").as_deref(), Ok("/dev/null"));
+    assert!(env::var("PGSERVICE").is_err());
+    assert!(env::var("PGOPTIONS").unwrap().contains("default_transaction_read_only=on"));
+    let mut sql = String::new();
+    std::io::stdin().read_to_string(&mut sql).unwrap();
+    assert!(sql.contains("current_user") && sql.contains("pg_stat_ssl"));
+    let upper = sql.to_ascii_uppercase();
+    for w in ["INSERT", "UPDATE", "DELETE", "CREATE", "DROP"] { assert!(!upper.contains(w)); }
+    if root.join("hang-psql").exists() {
+        fs::write(root.join("psql-started"), "started").unwrap();
+        thread::sleep(Duration::from_secs(20));
+    }
+    let user = env::var("PGUSER").unwrap();
+    let db = env::var("PGDATABASE").unwrap();
+    if user.contains("denied-connect-probe@") { eprintln!("connection closed"); process::exit(2); }
+    if user.contains("denied-login-probe@") { eprintln!("FATAL: Cloud SQL IAM service account authentication failed"); process::exit(2); }
+    let cu = if root.join("wrong-user").exists() { "SENTINEL_UNEXPECTED_USER_DO_NOT_SAVE" } else { &user };
+    let cd = if root.join("wrong-database").exists() { "SENTINEL_UNEXPECTED_DATABASE_DO_NOT_SAVE" } else { &db };
+    let ev = if root.join("wrong-engine").exists() { "15.12" } else { "16.15" };
+    println!("{{\"current_user\":{},\"database\":{},\"engine_version\":\"{ev}\",\"backend_ssl\":false}}", json_str(cu), json_str(cd));
+}
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    let mode = args.get(1).map(String::as_str).unwrap_or("");
+    let root = PathBuf::from(args.get(2).expect("root"));
+    let rest = args[3..].to_vec();
+    match mode {
+        "gcloud" => run_gcloud(root, rest),
+        "proxy" => run_proxy(root, rest),
+        "psql" => run_psql(root, rest),
+        _ => process::exit(99),
+    }
+}
+"#,
+        )
+        .unwrap();
+        let status = Command::new("rustc")
+            .args(["--edition=2024", "-O", "-o"])
+            .arg(&bin)
+            .arg(&src)
+            .status()
+            .unwrap();
+        assert!(status.success(), "compile pure-Rust mock");
+        bin
+    })
+}
+fn script(path: &Path, mode: &str, root: &Path) {
+    let wrapper = format!(
+        "#!/bin/sh\nexec '{}' '{}' '{}' \"$@\"\n",
+        mock_bin().display(),
+        mode,
+        root.display()
+    );
+    fs::write(path, wrapper).unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -58,6 +218,11 @@ impl Fixture {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&work, fs::Permissions::from_mode(0o700)).unwrap();
         }
+        fs::write(
+            root.join("ca.cnf"),
+            "[req]\ndistinguished_name = dn\nx509_extensions = v3_ca\n[dn]\n[v3_ca]\nbasicConstraints = critical,CA:TRUE\n",
+        )
+        .unwrap();
         assert!(
             Command::new("openssl")
                 .current_dir(&root)
@@ -75,8 +240,8 @@ impl Fixture {
                     "1",
                     "-subj",
                     "/CN=VDG Local GCP Adapter Fixture",
-                    "-addext",
-                    "basicConstraints=critical,CA:TRUE"
+                    "-config",
+                    "ca.cnf"
                 ])
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -170,89 +335,9 @@ impl Fixture {
             psql: root.join("psql"),
             work_dir: work,
         };
-        script(
-            &tools.gcloud,
-            r#"#!/usr/bin/env python3
-import json, os, pathlib, sys, time
-r=pathlib.Path(__file__).parent
-a=sys.argv[1:]
-assert '--project=vdg-fixture' in a
-assert not any(k.startswith('PG') or k.startswith('CSQL_PROXY_') for k in os.environ)
-assert os.environ.get('CLOUDSDK_AUTH_DISABLE_SSL_VALIDATION')=='false'
-assert os.environ.get('CLOUDSDK_CORE_LOG_HTTP')=='false'
-assert os.environ.get('CLOUDSDK_CORE_LOG_HTTP_REDACT_TOKEN')=='true'
-assert os.environ.get('CLOUDSDK_CORE_DISABLE_FILE_LOGGING')=='true'
-assert os.environ.get('CLOUDSDK_API_ENDPOINT_OVERRIDES_SQL')=='https://sqladmin.googleapis.com/'
-with (r/'commands.jsonl').open('a') as f: f.write(json.dumps(a)+'\n')
-with (r/'pids').open('a') as f: f.write(str(os.getpid())+'\n')
-if a[:2]==['config','list']: print((r/'properties.json').read_text())
-elif a[:3]==['sql','instances','describe']:
-    count=sum('"describe"' in line for line in (r/'commands.jsonl').read_text().splitlines())
-    if (r/'fail-after').exists() and count>1: sys.exit(2)
-    print((r/'instance.json').read_text())
-elif a[:2]==['projects','get-iam-policy']: print((r/'policy.json').read_text())
-elif a[:3]==['sql','users','list']: print((r/'users.json').read_text())
-elif a[:2]==['sql','generate-login-token']:
-    assert '--instance=guarded-postgres' in a
-    assert any(x.startswith('--impersonate-service-account=') for x in a)
-    if (r/'hang-token').exists():
-        pid=os.fork()
-        if pid==0:
-            with (r/'pids').open('a') as f: f.write(str(os.getpid())+'\n')
-            time.sleep(20);sys.exit(0)
-        time.sleep(20)
-    print('DUMMY_GCP_ACCESS_TOKEN_DO_NOT_PERSIST')
-else: sys.exit(91)
-"#,
-        );
-        script(
-            &tools.proxy,
-            r#"#!/usr/bin/env python3
-import json, os, pathlib, socket, sys, time
-r=pathlib.Path(__file__).parent
-if '--version' in sys.argv: print('cloud-sql-proxy version 2.26.3+fixture');sys.exit(0)
-a=sys.argv[1:]
-assert '--gcloud-auth' in a and '--auto-iam-authn' not in a
-assert '--address=127.0.0.1' in a
-assert a[-1]=='vdg-fixture:asia-northeast1:guarded-postgres'
-assert not any(k.startswith('CSQL_PROXY_') or k.startswith('PG') for k in os.environ)
-assert not any('DUMMY_GCP_ACCESS_TOKEN' in x for x in a)
-port=int(next(x.split('=',1)[1] for x in a if x.startswith('--port=')))
-s=socket.socket();s.bind(('127.0.0.1',port));s.listen()
-with (r/'pids').open('a') as f: f.write(str(os.getpid())+'\n')
-print(json.dumps({'message':'Listening on 127.0.0.1:'+str(port)}),flush=True)
-if any('denied-connect-probe@' in x for x in a):
-    message='403 cloudsql.instances.connect permission denied' if not (r/'unknown-403').exists() else '403 quota unavailable'
-    print(json.dumps({'message':message}),flush=True)
-while True: time.sleep(1)
-"#,
-        );
-        script(
-            &tools.psql,
-            r#"#!/usr/bin/env python3
-import json, os, pathlib, sys, time
-r=pathlib.Path(__file__).parent
-if '--version' in sys.argv: print('psql (PostgreSQL) 17.7');sys.exit(0)
-with (r/'pids').open('a') as f: f.write(str(os.getpid())+'\n')
-assert '--no-psqlrc' in sys.argv and '--no-password' in sys.argv and '--file=-' in sys.argv
-assert not any('DUMMY_GCP_ACCESS_TOKEN' in x for x in sys.argv)
-assert os.environ['PGHOST']=='127.0.0.1' and int(os.environ['PGPORT'])>0
-assert os.environ['PGPASSWORD']=='DUMMY_GCP_ACCESS_TOKEN_DO_NOT_PERSIST'
-assert os.environ['PGSSLMODE']=='disable' and os.environ['PGGSSENCMODE']=='disable'
-assert os.environ['PGSSLCERTMODE']=='disable' and os.environ['PGPASSFILE']=='/dev/null'
-assert 'PGSERVICE' not in os.environ
-assert 'default_transaction_read_only=on' in os.environ['PGOPTIONS']
-sql=sys.stdin.read()
-assert 'current_user' in sql and 'pg_stat_ssl' in sql
-assert all(word not in sql.upper() for word in ['INSERT','UPDATE','DELETE','CREATE','DROP'])
-if (r/'hang-psql').exists():
-    (r/'psql-started').write_text('started')
-    time.sleep(20)
-if 'denied-connect-probe@' in os.environ['PGUSER']: print('connection closed',file=sys.stderr);sys.exit(2)
-if 'denied-login-probe@' in os.environ['PGUSER']: print('FATAL: Cloud SQL IAM service account authentication failed',file=sys.stderr);sys.exit(2)
-print(json.dumps({'current_user':'SENTINEL_UNEXPECTED_USER_DO_NOT_SAVE' if (r/'wrong-user').exists() else os.environ['PGUSER'],'database':'SENTINEL_UNEXPECTED_DATABASE_DO_NOT_SAVE' if (r/'wrong-database').exists() else os.environ['PGDATABASE'],'engine_version':'15.12' if (r/'wrong-engine').exists() else '16.15','backend_ssl':False}))
-"#,
-        );
+        script(&tools.gcloud, "gcloud", &root);
+        script(&tools.proxy, "proxy", &root);
+        script(&tools.psql, "psql", &root);
         Self {
             root,
             tools,

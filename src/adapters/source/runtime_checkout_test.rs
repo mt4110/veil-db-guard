@@ -3,7 +3,7 @@ use super::{
     gce_host::*,
     runtime::{NativeProcReader, ProcReader, start_ticks},
     runtime_unix::{RuntimeUnixProcessSelection, RuntimeUnixSelection, collect},
-    runtime_witness::RuntimeWitnessPolicy,
+    runtime_witness::{RuntimeWitnessPolicy, RuntimeWitnessReplacement},
 };
 use crate::{
     adapters::{capabilities_for_policy, evidence::RunEvidenceArchive},
@@ -16,7 +16,7 @@ use crate::{
         policy::*,
         ports::EvidenceArchive,
         runtime_binding::RuntimeProcessSelector,
-        source::SourcePurpose,
+        source::{SourcePurpose, SourceRegistrationSnapshot},
         state::StateValue,
         state_v2::desired_for_change_v2,
     },
@@ -42,6 +42,8 @@ use tokio_util::sync::CancellationToken;
 const CONNECTOR_UID: u32 = 61001;
 const APP_UID: u32 = 61002;
 const GID: u32 = 61000;
+
+mod c3_runtime;
 
 struct Worker {
     child: Child,
@@ -95,24 +97,7 @@ impl Worker {
 
     fn selector(&mut self, uid: u32) -> RuntimeUnixProcessSelection {
         let fd = u32::try_from(self.next()["fd"].as_u64().unwrap()).unwrap();
-        let pid = self.child.id();
-        let proc = NativeProcReader::new(pid).unwrap();
-        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
-        RuntimeUnixProcessSelection {
-            selector: RuntimeProcessSelector {
-                pid,
-                expected_boot_id: std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
-                    .unwrap()
-                    .trim()
-                    .to_owned(),
-                expected_start_ticks: start_ticks(&stat, pid).unwrap(),
-                expected_executable_digest: proc
-                    .executable_digest(&CancellationToken::new())
-                    .unwrap(),
-            },
-            fd,
-            expected_uid: uid,
-        }
+        process_selection(self.child.id(), fd, uid)
     }
 
     fn finish(&mut self) {
@@ -123,6 +108,33 @@ impl Worker {
             self.marker
         );
     }
+}
+
+fn process_selection(pid: u32, fd: u32, uid: u32) -> RuntimeUnixProcessSelection {
+    let proc = NativeProcReader::new(pid).unwrap();
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+    RuntimeUnixProcessSelection {
+        selector: RuntimeProcessSelector {
+            pid,
+            expected_boot_id: std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+                .unwrap()
+                .trim()
+                .to_owned(),
+            expected_start_ticks: start_ticks(&stat, pid).unwrap(),
+            expected_executable_digest: proc.executable_digest(&CancellationToken::new()).unwrap(),
+        },
+        fd,
+        expected_uid: uid,
+    }
+}
+
+fn witness_key() -> (String, Vec<u8>) {
+    let pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+    let pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+    (
+        STANDARD.encode(pair.public_key().as_ref()),
+        pkcs8.as_ref().to_vec(),
+    )
 }
 
 impl Drop for Worker {
@@ -144,9 +156,172 @@ fn prepare(policy: &PolicyRevision, now: u64) -> PreparedChange {
     prepare_change(policy, &plan, &[], None, OperationLimits::default()).unwrap()
 }
 
+struct CheckoutRegistration {
+    snapshot: SourceRegistrationSnapshot,
+    config_bytes: Vec<u8>,
+    change: PreparedChange,
+    case: RequestedCase,
+    witnesses: RuntimeWitnessPolicy,
+}
+
+fn checkout_registration(
+    selection: RuntimeUnixSelection,
+    connector_key: String,
+    pool_key: String,
+    recovery: Option<&SourceRegistrationSnapshot>,
+    now: u64,
+) -> CheckoutRegistration {
+    checkout_registration_with_replacement(selection, connector_key, pool_key, recovery, None, now)
+}
+
+fn checkout_registration_with_replacement(
+    selection: RuntimeUnixSelection,
+    connector_key: String,
+    pool_key: String,
+    recovery: Option<&SourceRegistrationSnapshot>,
+    replacement_request: Option<&str>,
+    now: u64,
+) -> CheckoutRegistration {
+    let (fixture, mut config) = super::testsupport::fixture();
+    let mut snapshot = fixture.snapshot.gce().unwrap().clone();
+    let mut policy = parse_policy(include_str!("../../../examples/core-policy-v2.yaml")).unwrap();
+    policy.targets[0].resource.generation_fingerprint =
+        Some(config.endpoints[0].generation_digest.clone());
+    let grant = policy.grants[0].id.clone();
+    let subject = policy.grants[0].subject.clone();
+    policy
+        .subjects
+        .iter_mut()
+        .find(|s| s.id == subject)
+        .unwrap()
+        .identity
+        .immutable_id = Some(snapshot.native_identity.service_account_id.clone());
+    if let Some(recovery) = recovery {
+        let identity = &mut policy
+            .subjects
+            .iter_mut()
+            .find(|s| s.identity.principal == recovery.native_identity.service_account)
+            .unwrap()
+            .identity;
+        identity.immutable_id = Some(recovery.native_identity.service_account_id.clone());
+        identity.credential_source.kind = CredentialSourceKind::WorkloadIdentity;
+    }
+    if replacement_request.is_some() {
+        let (_, postgres_case, _) = super::postgres::tests::sample();
+        let generation = postgres_case
+            .address
+            .target
+            .native_ref
+            .generation_fingerprint;
+        config.endpoints[0].generation_digest = generation.clone().unwrap();
+        policy.targets[0].resource.generation_fingerprint = generation;
+        use_postgres_control_fixture(&mut config);
+    }
+    let source = fixture.request.source.source_id;
+    let route = "app-connector";
+    let provisional = prepare(&policy, now);
+    let scope = ConnectionBundle::prepare(&provisional, &grant, &source, route, 2)
+        .unwrap()
+        .witness_scope_digest();
+    let witnesses = RuntimeWitnessPolicy {
+        connector_key,
+        pool_key,
+        bundle_digest: scope.clone(),
+        previous_generation: 1,
+        active_generation: 2,
+        credential_binding_digest: "2".repeat(64),
+        not_before: now - 1,
+        replacement: replacement_request.map(|id| RuntimeWitnessReplacement {
+            request_id: id.into(),
+            active_generation: 3,
+            bundle_digest: ConnectionBundle::prepare(&provisional, &grant, &source, route, 3)
+                .unwrap()
+                .witness_scope_digest(),
+        }),
+    };
+    config.runtime_unix.push(RuntimeUnixBinding {
+        target_id: policy.targets[0].id.clone(),
+        grant_id: grant.clone(),
+        subject_id: subject.clone(),
+        route_id: route.into(),
+        selection,
+        witnesses: Some(witnesses.clone()),
+    });
+    let config_bytes = serde_json::to_vec(&config).unwrap();
+    snapshot.collector_config_digest = crate::config::hash_bytes(&config_bytes);
+    policy
+        .source_bindings
+        .iter_mut()
+        .find(|s| s.source_id == source)
+        .unwrap()
+        .revision_digest = snapshot.revision_digest().unwrap();
+    if let Some(recovery) = recovery {
+        policy
+            .source_bindings
+            .iter_mut()
+            .find(|binding| binding.registration_id == recovery.registration_id)
+            .unwrap()
+            .revision_digest = recovery.revision_digest().unwrap();
+    }
+    let change = prepare(&policy, now);
+    assert_eq!(
+        ConnectionBundle::prepare(&change, &grant, &source, route, 2)
+            .unwrap()
+            .witness_scope_digest(),
+        scope
+    );
+    let address = desired_for_change_v2(&policy, None, &[], now)
+        .unwrap()
+        .into_iter()
+        .find(|row| {
+            row.address.effect == EffectKindV2::RuntimeBinding
+                && row.address.subject_id == subject
+                && row.address.route.id == route
+        })
+        .unwrap()
+        .address;
+    let case = RequestedCase {
+        backend_tls_trust: None,
+        login_catalog_targets: vec![],
+        mysql_account_host: None,
+        id: "runtime-checkout".into(),
+        kind: FixedObservationCase::RuntimeBinding,
+        address,
+        purpose: SourcePurpose::Application,
+        endpoint: config.endpoints[0].endpoint.clone(),
+        port: 5432,
+        address_family: AddressFamily::Ipv4,
+    };
+    CheckoutRegistration {
+        snapshot,
+        config_bytes,
+        change,
+        case,
+        witnesses,
+    }
+}
+
+fn use_postgres_control_fixture(config: &mut CollectorConfig) {
+    config.schema_version = 2;
+    config.postgres = Some(super::postgres::PostgresCollectorConfig {
+        proxy_sha256: "f".repeat(64),
+        collect_connect_denial_audit: false,
+        collect_iam_inventory: false,
+        c3_public_connector: None,
+    });
+}
+
 #[test]
 #[ignore = "explicit Linux same-checkout acceptance: root, unix_diag, and cross-UID procfs"]
 fn same_checkout_real_witnesses_admit_and_reload() {
+    run_same_checkout(false);
+}
+#[test]
+#[ignore = "explicit Linux C3 work acceptance: root, unix_diag, and cross-UID procfs"]
+fn same_checkout_c3_work_admits_real_app_operations() {
+    run_same_checkout(true);
+}
+fn run_same_checkout(with_work: bool) {
     let cancel = CancellationToken::new();
     let dir = tempfile::tempdir().unwrap();
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o711)).unwrap();
@@ -182,92 +357,26 @@ fn same_checkout_real_witnesses_admit_and_reload() {
         path_gid: GID,
         path_mode: 0o660,
     };
-    let (fixture, mut config) = super::testsupport::fixture();
-    let mut snapshot = fixture.snapshot.gce().unwrap().clone();
-    let mut policy = parse_policy(include_str!("../../../examples/core-policy-v2.yaml")).unwrap();
-    policy.targets[0].resource.generation_fingerprint =
-        Some(config.endpoints[0].generation_digest.clone());
-    let grant = policy.grants[0].id.clone();
-    let subject = policy.grants[0].subject.clone();
-    policy
-        .subjects
-        .iter_mut()
-        .find(|s| s.id == subject)
-        .unwrap()
-        .identity
-        .immutable_id = Some(snapshot.native_identity.service_account_id.clone());
-    let source = fixture.request.source.source_id;
-    let route = "app-connector";
-    let now = crate::domain::now();
-    let provisional = prepare(&policy, now);
-    let scope = ConnectionBundle::prepare(&provisional, &grant, &source, route, 2)
-        .unwrap()
-        .witness_scope_digest();
-    let random = SystemRandom::new();
-    let key = || {
-        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&random).unwrap();
-        let pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
-        (
-            STANDARD.encode(pair.public_key().as_ref()),
-            STANDARD.encode(pkcs8.as_ref()),
-        )
-    };
-    let (connector_key, connector_pkcs8_base64) = key();
-    let (pool_key, pool_pkcs8_base64) = key();
-    let witnesses = RuntimeWitnessPolicy {
+    let (connector_key, connector_pkcs8) = witness_key();
+    let (pool_key, pool_pkcs8) = witness_key();
+    let CheckoutRegistration {
+        snapshot,
+        config_bytes,
+        change,
+        case,
+        witnesses,
+    } = checkout_registration(
+        selection.clone(),
         connector_key,
         pool_key,
-        bundle_digest: scope.clone(),
-        previous_generation: 1,
-        active_generation: 2,
-        credential_binding_digest: "2".repeat(64),
-        not_before: now - 1,
-    };
-    config.runtime_unix.push(RuntimeUnixBinding {
-        target_id: policy.targets[0].id.clone(),
-        grant_id: grant.clone(),
-        subject_id: subject.clone(),
-        route_id: route.into(),
-        selection: selection.clone(),
-        witnesses: Some(witnesses.clone()),
-    });
-    let config_bytes = serde_json::to_vec(&config).unwrap();
-    snapshot.collector_config_digest = crate::config::hash_bytes(&config_bytes);
-    policy
-        .source_bindings
-        .iter_mut()
-        .find(|s| s.source_id == source)
-        .unwrap()
-        .revision_digest = snapshot.revision_digest().unwrap();
-    let change = prepare(&policy, now);
-    assert_eq!(
-        ConnectionBundle::prepare(&change, &grant, &source, route, 2)
-            .unwrap()
-            .witness_scope_digest(),
-        scope
+        None,
+        crate::domain::now(),
     );
-    let address = desired_for_change_v2(&policy, None, &[], now)
-        .unwrap()
-        .into_iter()
-        .find(|row| {
-            row.address.effect == EffectKindV2::RuntimeBinding
-                && row.address.subject_id == subject
-                && row.address.route.id == route
-        })
-        .unwrap()
-        .address;
-    let case = RequestedCase {
-        backend_tls_trust: None,
-        login_catalog_targets: vec![],
-        mysql_account_host: None,
-        id: "runtime-checkout".into(),
-        kind: FixedObservationCase::RuntimeBinding,
-        address,
-        purpose: SourcePurpose::Application,
-        endpoint: config.endpoints[0].endpoint.clone(),
-        port: 5432,
-        address_family: AddressFamily::Ipv4,
-    };
+    let grant = case.address.grant_id.clone();
+    let source = case.address.source.source_id.clone();
+    let route = case.address.route.id.clone();
+    let connector_pkcs8_base64 = STANDARD.encode(connector_pkcs8);
+    let pool_pkcs8_base64 = STANDARD.encode(pool_pkcs8);
     let ledger_path = dir.path().join("ledger.sqlite");
     let mut ledger = EvidenceStore::open(&ledger_path).unwrap();
     ledger.register_source(&snapshot, None).unwrap();
@@ -288,6 +397,41 @@ fn same_checkout_real_witnesses_admit_and_reload() {
         )
         .unwrap();
 
+    let work_started_at = crate::domain::now();
+    let work_plan = crate::core::c3_work::WorkPlan {
+        operation_id: issued.request.operation_id.clone(),
+        change_hash: change.change_hash.clone(),
+        target_native_id: case.address.target.native_ref.native_id.clone(),
+        target_generation: case
+            .address
+            .target
+            .native_ref
+            .generation_fingerprint
+            .clone()
+            .unwrap(),
+        settings_digest: "f".repeat(64),
+        app_source: source.clone(),
+        recovery_source: "recovery-runtime".into(),
+        workload_digest: crate::config::hash_bytes(b"local-app-session-query-v1"),
+        started_at: work_started_at,
+        finished_at: work_started_at + 12,
+        max_gap_seconds: 10,
+        slots: vec![
+            crate::core::c3_work::WorkSlot {
+                id: "during-first".into(),
+                not_before: work_started_at,
+                deadline: work_started_at + 7,
+            },
+            crate::core::c3_work::WorkSlot {
+                id: "during-second".into(),
+                not_before: work_started_at + 8,
+                deadline: work_started_at + 12,
+            },
+        ],
+        runtime_requests: vec![issued.request.request_id.clone()],
+        app_connection_request: "app-new".into(),
+        recovery_connection_request: "recovery-new".into(),
+    };
     connector.send(json!({
         "issued": issued, "case_id": case.id, "selection": selection,
         "policy": witnesses, "connector_pkcs8_base64": connector_pkcs8_base64,
@@ -302,6 +446,7 @@ fn same_checkout_real_witnesses_admit_and_reload() {
         "issued": issued, "case_id": case.id, "not_before": witnesses.not_before,
         "policy": witnesses, "pool_pkcs8_base64": pool_pkcs8_base64,
         "application": selection.app.selector, "connector": selection.connector.selector,
+        "work_plan": if with_work {Some(&work_plan)} else {None},
     }));
     let pool = app.next();
     let trigger = connector.child.stdin.as_mut().unwrap();
@@ -319,7 +464,7 @@ fn same_checkout_real_witnesses_admit_and_reload() {
     };
     let input = serde_json::to_vec(&json!({
         "candidate": pool["candidate"], "pool": pool["pool"],
-        "connector": connector_proof["connector"],
+        "connector": connector_proof["connector"], "work": pool["work"],
     }))
     .unwrap();
     let capture =
@@ -338,7 +483,23 @@ fn same_checkout_real_witnesses_admit_and_reload() {
     assert_eq!(facts.claims().len(), 1);
     assert_eq!(facts.claims()[0].observed, StateValue::Present);
     let (_, payloads) = archive.read(&issued, &receipt.archive).unwrap();
-    assert_eq!(payloads.len(), 3);
+    assert_eq!(payloads.len(), if with_work { 5 } else { 3 });
+    if with_work {
+        let configs = std::collections::BTreeMap::from([(
+            issued.snapshot.registration_id().to_string(),
+            config_bytes.clone(),
+        )]);
+        let work = super::c3_work::test_runtime_work(
+            &mut ledger,
+            &archive,
+            &change,
+            &work_plan,
+            &configs,
+            evaluated_at,
+        );
+        assert_eq!(work.verdict, crate::core::c3_work::WorkVerdict::Pass);
+        assert_eq!(work.admission_ids, vec![receipt.id.clone()]);
+    }
     assert_close_gate(&change, &facts, evaluated_at, receipt.valid_until);
     // Cancel the test connector while the checkout is still held. Dropping
     // the app first can race the relay shutdown with a TLS EOF.

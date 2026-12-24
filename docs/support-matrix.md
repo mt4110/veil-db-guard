@@ -1,24 +1,16 @@
 # 初期対象行列（T01）
 
-K10更新: [source取得と新実行契約の対応範囲](core/k10-native-source-execution.md)を追加しました。GCP PG16.15/東京/GCE root host、AWS PG16.15・MySQL8.0.43/東京/EC2 root hostの初期接続を実装・ローカル検証します。native拒否・TLS区間・inventory・runtimeの不足はUnknownを維持します。以下の旧単位の手順・結果は履歴として保持します。
+次の表は既存DB保護の実装対象です。対応する構成はバージョンや認証方式を限定しています。
 
-K08更新: PostgreSQLのGCP/AWS対応を維持し、既存AWS RDS MySQL 8.0.43／専用Proxyのアダプターを追加しました。[現在の組合せ・CLI・部分失敗と未確認の境界](core/k08-mysql.md)を参照します。実クラウド・実DBへの操作は行っていません。
+| 構成 | 確認できている範囲 |
+| --- | --- |
+| [GCP Cloud SQL PostgreSQL 16.15](core/k05-native.md) | 導入とK12の限定補償はローカル検証。専用環境では接続確認CLIと拒否試験を実施 |
+| [AWS RDS PostgreSQL 16.15](core/k07-aws.md) | 導入とK11の同一接続証拠受入はローカル検証。実RDS Proxyは未検証 |
+| [AWS RDS MySQL 8.0.43](core/k08-mysql.md) | 限定した導入・接続経路はローカル検証。実RDS Proxyと同一接続の独立照合は未確認 |
 
-K07更新: 既存RDS PostgreSQL／専用RDS Proxy向けのコードとローカル検証を追加しました。[現在の対応・操作・効果待ちの境界](core/k07-aws.md)を参照します。実AWS操作やworkload sourceに束縛した直通拒否の確認は行っていません。
+実環境で既存DBへの導入を一通り終えた構成はありません。Linuxの確認範囲は[ビルド環境](build-environment.md)を参照してください。
 
-現在の導入executorは[K08の組合せ一覧](core/k08-mysql.md#現在の組合せ)を正とします。[K05](core/k05-native.md)のGCP PostgreSQL、K07のAWS PostgreSQLを維持してMySQLを追加しました。実環境の適用成功・Linux動作は未確認です。直通timeoutのみはWaitingEffectのままです。以下は履歴を含むAWS初期観測対象の表です。
-
-環境固定の追加: Rust 1.98.1を`rust-toolchain.toml`で指定し、miseから同じ版を利用します。台帳用SQLiteは同梱3.54.1へ変更しました。[固定ビルド環境](build-environment.md)に現在の構成を記載します。以下T01時点の行列は履歴を保持し、Linux動作確認済みへは広げません。
-
-[基幹設計](core/README.md)は配置先とDBを二軸に分け、K05〜K08で限定executorを実装・ローカル検証しました。以下T01時点の表は旧観測CLIの固定対象で、現在のnative executorの全組合せを表すものではありません。
-
-確認日: 2026-11-02。この表は実装・ローカル検証の固定対象です。AWS上で動作確認済みという表示ではありません。既存の設計資料は保全し、対象の具体化をここへ記録します。
-
-追加調査: 実機検証準備の承認後にSTS本人確認は成功しましたが、RDSの版/instance option読取APIはAccessDeniedでした。以下の表の「認証/API未実行」「今回は呼びません」は当初のローカル検証時点の記録です。最新の利用可能環境・費用と未解決点は[複数クラウド検証準備](multicloud-preparation.md)を参照します。実装対象自体は広げていません。
-
-その後、新規GCP Cloud SQL PostgreSQL 16.15を標準ツールで部分検証し、専用環境の撤収状態まで確認しました。[GCP実機結果](gcp-feasibility.md)は手動の別実験であり、以下のVeil CLIの対応対象とは区別します。
-
-追加承認後にGCP adapterを実装し、`gcp check/report`でCloud SQL PostgreSQL 16.15・asia-northeast1・同一projectのkeyless SA・Public IPv4/instance固有CAを検証しました。[対応範囲・CLI実機記録](gcp-cli.md)を参照します。以下の表はAWS向け旧観測CLIの初期対象として維持し、GCP設定は別schemaです。K08のMySQL native実装と、旧CLIの対応範囲を混同しません。
+以下は初期AWS観測CLI（T01）の対象と当時の確認記録です。
 
 ## 固定する対象
 

@@ -4,12 +4,35 @@ use super::gce_host::{CaseDiagnostic, SourceError};
 use crate::core::postgres_login::{
     LoginCatalogFact, PostgresLoginFailure, PostgresLoginFailureKind,
 };
+use crate::core::source::SourcePurpose;
 use crate::core::{admission::IssuedObservation, evidence::*, policy::*, state::*};
 use serde::{Deserialize, Serialize};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 
 pub const PROXY_PATH: &str = "/usr/local/libexec/cloud-sql-proxy";
 pub const PROXY_VERSION: &str = "2.26.3";
+pub(super) const RUNTIME_API_SCOPE: &str = "https://www.googleapis.com/auth/cloud-platform";
+pub(super) const RUNTIME_LOGIN_SCOPE: &str = "https://www.googleapis.com/auth/sqlservice.login";
+
+/// Derive the registration pin checked by the instrumented connector.
+/// The collector config digest is omitted because this pin is part of it.
+pub fn runtime_credential_binding_digest(
+    source: &crate::core::source::SourceRegistrationSnapshot,
+    target: &ResourceIdentity,
+) -> Result<String, SourceError> {
+    let binding = serde_json::to_vec(&(
+        "k11-gcp-metadata-credentials-v1",
+        &source.registration_id,
+        source.trust_epoch,
+        &source.native_identity,
+        RUNTIME_API_SCOPE,
+        RUNTIME_LOGIN_SCOPE,
+        target,
+    ))
+    .map_err(|_| SourceError::Invalid)?;
+    Ok(crate::config::hash_bytes(&binding))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PostgresCollectorConfig {
@@ -19,13 +42,116 @@ pub struct PostgresCollectorConfig {
     pub collect_connect_denial_audit: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub collect_iam_inventory: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub c3_public_connector: Option<C3PublicConnectorBinding>,
 }
 impl PostgresCollectorConfig {
     pub(super) fn validate(&self) -> Result<(), SourceError> {
         if !crate::core::policy::valid_hash(&self.proxy_sha256) {
             return Err(SourceError::Invalid);
         }
+        if let Some(binding) = &self.c3_public_connector {
+            binding.validate()?;
+            if self.collect_connect_denial_audit || self.collect_iam_inventory {
+                return Err(SourceError::Invalid);
+            }
+        }
         Ok(())
+    }
+}
+
+/// Exact native route opt-in from the registered collector configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct C3PublicConnectorBinding {
+    pub purpose: SourcePurpose,
+    pub target_id: String,
+    pub native_id: String,
+    pub generation: String,
+    pub database: String,
+    pub grant_id: String,
+    pub subject_id: String,
+    pub route_id: String,
+    pub target_public_ip: Ipv4Addr,
+    pub tls_hostname: String,
+}
+
+fn c3_native_case(c: &RequestedCase) -> bool {
+    c.address.route.kind == RouteKind::NativeConnector
+        && c.address.target.placement.kind == PlacementKind::GcpCloudSql
+        && c.address.target.placement.region == "asia-northeast1"
+        && c.address.target.engine_binding.family == EngineFamily::PostgreSql
+        && c.address.target.engine_binding.version == "16.15"
+        && c.address_family == AddressFamily::Ipv4
+        && c.port == 5432
+        && c.login_catalog_targets.is_empty()
+        && matches!(
+            (c.purpose, c.kind, &c.address.effect),
+            (
+                SourcePurpose::Application,
+                FixedObservationCase::NewConnection,
+                EffectKindV2::NewConnections
+            ) | (
+                SourcePurpose::Application,
+                FixedObservationCase::RuntimeBinding,
+                EffectKindV2::RuntimeBinding
+            ) | (
+                SourcePurpose::Recovery,
+                FixedObservationCase::TargetHealth,
+                EffectKindV2::NewConnections
+            )
+        )
+}
+
+impl C3PublicConnectorBinding {
+    fn validate(&self) -> Result<(), SourceError> {
+        if !matches!(
+            self.purpose,
+            SourcePurpose::Application | SourcePurpose::Recovery
+        ) || ![
+            &self.target_id,
+            &self.database,
+            &self.grant_id,
+            &self.subject_id,
+            &self.route_id,
+        ]
+        .into_iter()
+        .all(|id| valid_id(id))
+            || self.native_id.is_empty()
+            || self.native_id.len() > 240
+            || !valid_hash(&self.generation)
+            || !super::c3_direct::public_ip(self.target_public_ip)
+            || !matches!(
+                rustls::pki_types::ServerName::try_from(self.tls_hostname.as_str()),
+                Ok(rustls::pki_types::ServerName::DnsName(_))
+            )
+        {
+            return Err(SourceError::Invalid);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn matches_case(&self, c: &RequestedCase) -> bool {
+        c3_native_case(c)
+            && c.purpose == self.purpose
+            && c.address.target_id == self.target_id
+            && c.address.target.native_ref.native_id == self.native_id
+            && c.address.target.native_ref.generation_fingerprint.as_ref() == Some(&self.generation)
+            && c.address.target.engine_binding.database == self.database
+            && c.address.grant_id == self.grant_id
+            && c.address.subject_id == self.subject_id
+            && c.address.route.id == self.route_id
+            && c.endpoint == self.tls_hostname
+    }
+
+    pub(super) fn matches_endpoint(&self, e: &super::gce_host::CollectorEndpoint) -> bool {
+        e.target_id == self.target_id
+            && e.native_id == self.native_id
+            && e.generation_digest == self.generation
+            && e.database == self.database
+            && e.endpoint == self.tls_hostname
+            && e.ip == IpAddr::V4(self.target_public_ip)
+            && e.port == 5432
     }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,12 +163,17 @@ pub(super) struct InstanceIdentity {
     pub connection_name: String,
     pub create_time: String,
     pub database_version: String,
-    pub private_ip: IpAddr,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_ip: Option<IpAddr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_ip: Option<Ipv4Addr>,
 }
 impl InstanceIdentity {
     pub(super) fn matches(&self, c: &RequestedCase) -> bool {
         let t = &c.address.target;
-        t.placement.kind == PlacementKind::GcpCloudSql
+        self.selected_ip().is_some()
+            && (self.primary_ip.is_none() || c3_native_case(c))
+            && t.placement.kind == PlacementKind::GcpCloudSql
             && t.engine_binding.family == EngineFamily::PostgreSql
             && t.engine_binding.version == "16.15"
             && self.database_version == "POSTGRES_16"
@@ -60,6 +191,14 @@ impl InstanceIdentity {
                     )
                     .as_str(),
                 )
+    }
+
+    pub(super) fn selected_ip(&self) -> Option<IpAddr> {
+        match (self.private_ip, self.primary_ip) {
+            (Some(ip), None) => Some(ip),
+            (None, Some(ip)) if super::c3_direct::public_ip(ip) => Some(IpAddr::V4(ip)),
+            _ => None,
+        }
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -198,7 +337,7 @@ pub(super) fn normalize(
             && s.login_oid != 0
             && s.login_can_login
     });
-    // A pinned connector's successful private IPC session establishes its remote
+    // A pinned connector's successful local Unix IPC session establishes its remote
     // TLS recipe. pg_stat_ssl alone is never used for CA/hostname assurance.
     let channel = target && session && p.connected;
     let yes = || Assurance::Verified {
@@ -410,7 +549,8 @@ pub(super) mod tests {
             ),
             create_time: "2026-01-01T00:00:00Z".into(),
             database_version: "POSTGRES_16".into(),
-            private_ip: "10.0.0.1".parse().unwrap(),
+            private_ip: Some("10.0.0.1".parse().unwrap()),
+            primary_ip: None,
         };
         c.address.target.native_ref.generation_fingerprint =
             Some(crate::adapters::deployment::gcp::generation_fingerprint(
