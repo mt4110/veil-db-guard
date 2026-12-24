@@ -218,6 +218,11 @@ impl Fixture {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&work, fs::Permissions::from_mode(0o700)).unwrap();
         }
+        fs::write(
+            root.join("ca.cnf"),
+            "[req]\ndistinguished_name = dn\nx509_extensions = v3_ca\n[dn]\n[v3_ca]\nbasicConstraints = critical,CA:TRUE\n",
+        )
+        .unwrap();
         assert!(
             Command::new("openssl")
                 .current_dir(&root)
@@ -235,8 +240,8 @@ impl Fixture {
                     "1",
                     "-subj",
                     "/CN=VDG Local GCP Adapter Fixture",
-                    "-addext",
-                    "basicConstraints=critical,CA:TRUE"
+                    "-config",
+                    "ca.cnf"
                 ])
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
