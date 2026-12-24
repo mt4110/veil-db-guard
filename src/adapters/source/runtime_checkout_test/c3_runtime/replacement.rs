@@ -446,7 +446,7 @@ async fn same_checkout_c3_recovery_admits_replacement_work() {
         now(),
     );
     assert_eq!(report.verdict, WorkVerdict::Pass);
-    assert_eq!(report.admission_ids, [admission_id.clone()]);
+    assert_eq!(report.admission_ids, std::slice::from_ref(&admission_id));
 
     // Isolate the controller's work verdict from live management/direct
     // evidence. The two GCE envelopes here are explicitly fixture controls.
