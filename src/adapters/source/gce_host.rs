@@ -1,10 +1,12 @@
 //! GCE host-network source collection. The positive verifier is obtainable only
 //! from a pinned SSH capture + Google signature verification, never a wire flag.
+pub(crate) use super::jwt::IdentityVerificationFailure;
 use super::{jwt::GoogleSigningKeys, process};
 use crate::core::{
     admission::*,
     evidence::*,
     ports::{EvidenceArchive, EvidenceLedger, ObservationVerifier},
+    runtime_cutover::{RuntimeCutoverIntent, RuntimeCutoverSelection},
     source::*,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -123,6 +125,8 @@ pub struct CollectorConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub postgres: Option<super::postgres::PostgresCollectorConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub c3_direct: Option<super::c3_direct::Binding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route_denial: Option<super::route_denial::GcpRouteDenialConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kernel_origin: Option<super::origin::HostKernelOriginConfig>,
@@ -143,18 +147,65 @@ pub struct RuntimeUnixBinding {
     pub witnesses: Option<super::runtime_witness::RuntimeWitnessPolicy>,
 }
 impl RuntimeUnixBinding {
-    pub(super) fn matches(&self, address: &EffectAddress) -> bool {
+    pub(crate) fn matches(&self, address: &EffectAddress) -> bool {
         self.target_id == address.target_id
             && self.grant_id == address.grant_id
             && self.subject_id == address.subject_id
             && self.route_id == address.route.id
             && address.route.kind == crate::core::policy::RouteKind::NativeConnector
     }
+
+    /// Select the registered pool generation from the issued request identity.
+    pub(crate) fn cutover_intent(
+        &self,
+        issued: &IssuedObservation,
+        case: &RequestedCase,
+    ) -> Result<RuntimeCutoverIntent, SourceError> {
+        if case.kind != FixedObservationCase::RuntimeBinding || !self.matches(&case.address) {
+            return Err(SourceError::ContextUnverified);
+        }
+        let policy = self.witnesses.as_ref().ok_or(SourceError::Unsupported)?;
+        policy.validate()?;
+        let (bundle_digest, previous_generation, active_generation) = match &policy.replacement {
+            Some(pin) if pin.request_id == issued.request.request_id => (
+                &pin.bundle_digest,
+                policy.active_generation,
+                pin.active_generation,
+            ),
+            _ => (
+                &policy.bundle_digest,
+                policy.previous_generation,
+                policy.active_generation,
+            ),
+        };
+        RuntimeCutoverIntent::for_case(
+            issued,
+            case,
+            RuntimeCutoverSelection {
+                bundle_digest: bundle_digest.clone(),
+                previous_generation,
+                active_generation,
+                application: self.selection.app.selector.clone(),
+                connector: self.selection.connector.selector.clone(),
+                cloud_iam_principal: issued
+                    .snapshot
+                    .gce()
+                    .ok_or(SourceError::Unsupported)?
+                    .native_identity
+                    .service_account
+                    .clone(),
+                credential_binding_digest: policy.credential_binding_digest.clone(),
+            },
+            policy.not_before,
+        )
+        .map_err(|_| SourceError::ContextUnverified)
+    }
 }
 impl CollectorConfig {
     pub(super) fn validate_runtime_unix(&self) -> Result<(), SourceError> {
         use crate::core::policy::valid_id;
         let mut seen = std::collections::BTreeSet::new();
+        let mut replacement_requests = std::collections::BTreeSet::new();
         if self.runtime_unix.len() > MAX_CASES_PER_SOURCE {
             return Err(SourceError::Limit);
         }
@@ -171,7 +222,12 @@ impl CollectorConfig {
             entry.selection.validate()?;
             if let Some(witnesses) = &entry.witnesses {
                 witnesses.validate()?;
-                if entry.selection.app.expected_uid == entry.selection.connector.expected_uid {
+                if entry.selection.app.expected_uid == entry.selection.connector.expected_uid
+                    || witnesses
+                        .replacement
+                        .as_ref()
+                        .is_some_and(|pin| !replacement_requests.insert(&pin.request_id))
+                {
                     return Err(SourceError::Invalid);
                 }
             }
@@ -198,13 +254,72 @@ impl CollectorConfig {
         {
             return Err(SourceError::ContextUnverified);
         }
+        if let Some(binding) = &self.c3_direct {
+            binding.validate()?;
+            if self
+                .endpoints
+                .iter()
+                .filter(|e| binding.matches_endpoint(e))
+                .count()
+                != 1
+            {
+                return Err(SourceError::Invalid);
+            }
+        }
+        if i.request
+            .cases
+            .iter()
+            .any(|c| c.id == super::c3_direct::CASE_ID)
+            && (i.request.cases.len() != 1
+                || self
+                    .c3_direct
+                    .as_ref()
+                    .is_none_or(|b| !b.matches(&i.request.cases[0])))
+        {
+            return Err(SourceError::Invalid);
+        }
         if let Some(pg) = &self.postgres {
             pg.validate()?;
+            if let Some(binding) = &pg.c3_public_connector
+                && (self
+                    .endpoints
+                    .iter()
+                    .filter(|e| binding.matches_endpoint(e))
+                    .count()
+                    != 1
+                    || self.c3_direct.as_ref().is_some_and(|direct| {
+                        binding.purpose != crate::core::source::SourcePurpose::Application
+                            || binding.target_id != direct.target_id
+                            || binding.native_id != direct.native_id
+                            || binding.generation != direct.generation
+                            || binding.database != direct.database
+                            || binding.target_public_ip != direct.target_public_ip
+                            || binding.tls_hostname != direct.tls_hostname
+                    })
+                    || i.request.cases.iter().any(|case| {
+                        case.address.route.kind == crate::core::policy::RouteKind::NativeConnector
+                            && (i.request.cases.len() != 1 || !binding.matches_case(case))
+                    }))
+            {
+                return Err(SourceError::ContextUnverified);
+            }
         }
         if let Some(runtime) = &self.runtime {
             runtime.validate()?;
         }
         self.validate_runtime_unix()?;
+        if let Some(binding) = self.runtime_unix.iter().find(|binding| {
+            binding
+                .witnesses
+                .as_ref()
+                .and_then(|policy| policy.replacement.as_ref())
+                .is_some_and(|pin| pin.request_id == i.request.request_id)
+        }) {
+            let [case] = i.request.cases.as_slice() else {
+                return Err(SourceError::ContextUnverified);
+            };
+            binding.cutover_intent(i, case)?;
+        }
         if self.route_denial.is_some() && self.kernel_origin.is_some() {
             return Err(SourceError::Invalid);
         }
@@ -292,6 +407,8 @@ pub(super) struct CollectorReply {
     pub diagnostics: Vec<CaseDiagnostic>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub route_denials: Vec<super::route_denial::GcpRouteObservation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub c3_direct: Option<super::c3_direct::Record>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub kernel_probes: Vec<super::origin::HostKernelProbeRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -374,6 +491,41 @@ pub struct SshAccess {
     pub identity_file: PathBuf,
     pub work_directory: PathBuf,
 }
+
+/// Enroll the signed creation time on the intended VM. The caller supplies
+/// the independently obtained Compute Engine identity before registration.
+/// The token stays in memory and only the verified timestamp leaves this call.
+#[cfg(unix)]
+pub async fn attest_gce_jwt_creation_time(
+    expected: &GceVmIdentity,
+    cancel: &CancellationToken,
+) -> Result<u64, SourceError> {
+    use ring::rand::{SecureRandom, SystemRandom};
+
+    expected.validate().map_err(|_| SourceError::Invalid)?;
+    if expected.jwt_created_at_unix.is_some() {
+        return Err(SourceError::Invalid);
+    }
+    let mut nonce = [0; 32];
+    SystemRandom::new()
+        .fill(&mut nonce)
+        .map_err(|_| SourceError::Unavailable)?;
+    let audience = format!(
+        "urn:veil-db-guard:source-enrollment:v1:{}",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(nonce),
+    );
+    let keys = GoogleSigningKeys::fetch(cancel).await?;
+    let requested_at = crate::domain::now();
+    let token = super::collector::metadata_identity(&audience, cancel).await?;
+    keys.verify_enrollment(
+        &token,
+        expected,
+        &audience,
+        requested_at,
+        crate::domain::now(),
+    )
+}
+
 pub struct GceCapture {
     pub bundle: Vec<u8>,
     pub payloads: Vec<EvidencePayload>,
@@ -398,7 +550,7 @@ impl GceCapture {
         input: &[u8],
         now: u64,
     ) -> Result<Self, SourceError> {
-        use super::runtime_witness::{Input, MAX_WITNESS_INPUT};
+        use super::runtime_witness::{MAX_WITNESS_INPUT, RuntimeWitnessInput};
         use crate::core::runtime_cutover::*;
         use crate::core::state::{ArtifactRef, StateValue};
         let hash = crate::config::hash_bytes;
@@ -414,7 +566,8 @@ impl GceCapture {
         let config: CollectorConfig =
             serde_json::from_slice(pinned_config).map_err(|_| SourceError::Invalid)?;
         config.validate_request(issued)?;
-        let input: Input = serde_json::from_slice(input).map_err(|_| SourceError::Invalid)?;
+        let input: RuntimeWitnessInput =
+            serde_json::from_slice(input).map_err(|_| SourceError::Invalid)?;
         let case = issued
             .request
             .cases
@@ -427,27 +580,7 @@ impl GceCapture {
             .find(|entry| entry.matches(&case.address))
             .ok_or(SourceError::Unsupported)?;
         let policy = binding.witnesses.as_ref().ok_or(SourceError::Unsupported)?;
-        let intent = RuntimeCutoverIntent::for_case(
-            issued,
-            case,
-            RuntimeCutoverSelection {
-                bundle_digest: policy.bundle_digest.clone(),
-                previous_generation: policy.previous_generation,
-                active_generation: policy.active_generation,
-                application: binding.selection.app.selector.clone(),
-                connector: binding.selection.connector.selector.clone(),
-                cloud_iam_principal: issued
-                    .snapshot
-                    .gce()
-                    .ok_or(SourceError::Unsupported)?
-                    .native_identity
-                    .service_account
-                    .clone(),
-                credential_binding_digest: policy.credential_binding_digest.clone(),
-            },
-            policy.not_before,
-        )
-        .map_err(|_| SourceError::ContextUnverified)?;
+        let intent = binding.cutover_intent(issued, case)?;
         let mut bundle = ObservationBundleWire::parse_untrusted(&self.bundle)
             .map_err(|_| SourceError::Invalid)?;
         let mut findings = self
@@ -476,7 +609,7 @@ impl GceCapture {
         {
             return Err(SourceError::ContextUnverified);
         }
-        let signed_payloads = [
+        let mut signed_payloads = vec![
             EvidencePayload {
                 id: "k11-connector-witness".into(),
                 bytes: serde_json::to_vec(&input.connector).map_err(|_| SourceError::Invalid)?,
@@ -513,6 +646,26 @@ impl GceCapture {
         }));
         let proof = verify_runtime_cutover(&intent, &input.candidate, &mut verified, now)
             .map_err(|_| SourceError::ContextUnverified)?;
+        if input.work.len() > 8 {
+            return Err(SourceError::Limit);
+        }
+        for (index, work) in input.work.into_iter().enumerate() {
+            let statement: super::runtime_witness::Statement<
+                crate::core::c3_work::WorkObservation,
+            > = work.verify(&policy.pool_key, super::runtime_witness::WORK_DOMAIN)?;
+            if statement.context != *intent.context()
+                || statement.observation.candidate != input.candidate
+                || statement.observed_at > now
+                || statement.valid_until <= now
+                || statement.observation.attempt.finished_at > statement.observed_at
+            {
+                return Err(SourceError::ContextUnverified);
+            }
+            signed_payloads.push(EvidencePayload {
+                id: format!("c3-work-{index}"),
+                bytes: serde_json::to_vec(&work).map_err(|_| SourceError::Invalid)?,
+            });
+        }
         for payload in signed_payloads {
             let sha256 = hash(&payload.bytes);
             bundle.artifacts.push(ArtifactRef {
@@ -611,6 +764,36 @@ pub async fn capture_gce_source(
     cancel: &CancellationToken,
     allow_native_read: bool,
 ) -> Result<GceCapture, SourceError> {
+    capture_gce_source_traced(i, access, cancel, allow_native_read, |_| {}).await
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum GceCaptureStage {
+    Preflight,
+    VerifierKeys,
+    Ssh,
+    Decode,
+    DecodeFailure(GceReplyFailure),
+    Verify,
+    IdentityFailure(IdentityVerificationFailure),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum GceReplyFailure {
+    ReplyJson,
+    ReplyRequestDigest,
+    CollectorDeclaredInvalid,
+}
+
+pub(crate) async fn capture_gce_source_traced(
+    i: &IssuedObservation,
+    access: &SshAccess,
+    cancel: &CancellationToken,
+    allow_native_read: bool,
+    mut stage: impl FnMut(GceCaptureStage),
+) -> Result<GceCapture, SourceError> {
+    stage(GceCaptureStage::Preflight);
     if !allow_native_read {
         return Err(SourceError::PermissionRequired);
     }
@@ -625,7 +808,9 @@ pub async fn capture_gce_source(
     trusted_program(Path::new("/usr/bin/ssh"))?;
     private_file(&access.identity_file, 16384)?;
     let known_hosts = prepare_known_hosts(i, access)?;
+    stage(GceCaptureStage::VerifierKeys);
     let keys = GoogleSigningKeys::fetch(cancel).await?;
+    stage(GceCaptureStage::Ssh);
     let args = ssh_arguments(&i.snapshot, access, &known_hosts)?;
     let input = serde_json::to_vec(i).map_err(|_| SourceError::Invalid)?;
     if input.len() > MAX_REQUEST_BYTES {
@@ -659,22 +844,43 @@ pub async fn capture_gce_source(
             .try_into()
             .map_err(|_| SourceError::Limit)?,
     };
-    let reply = decode_reply(&bytes, i)?;
-    verify_reply(i, reply, window, &keys, crate::domain::now())
+    stage(GceCaptureStage::Decode);
+    let reply = decode_reply(&bytes, i, |failure| {
+        stage(GceCaptureStage::DecodeFailure(failure));
+    })?;
+    stage(GceCaptureStage::Verify);
+    verify_reply_traced(i, reply, window, &keys, crate::domain::now(), |failure| {
+        stage(GceCaptureStage::IdentityFailure(failure));
+    })
 }
 
-fn decode_reply(bytes: &[u8], i: &IssuedObservation) -> Result<CollectorReply, SourceError> {
+fn decode_reply(
+    bytes: &[u8],
+    i: &IssuedObservation,
+    mut failure: impl FnMut(GceReplyFailure),
+) -> Result<CollectorReply, SourceError> {
     if bytes.len() > MAX_REPLY_BYTES {
         return Err(SourceError::Limit);
     }
-    match serde_json::from_slice(bytes).map_err(|_| SourceError::Invalid)? {
+    match serde_json::from_slice(bytes).map_err(|_| {
+        failure(GceReplyFailure::ReplyJson);
+        SourceError::Invalid
+    })? {
         CollectorResponse::Success { reply } => Ok(*reply),
         CollectorResponse::Failure {
             request_digest,
             code,
         } => {
-            if request_digest != i.request.digest().map_err(|_| SourceError::Invalid)? {
+            if !i
+                .request
+                .digest()
+                .is_ok_and(|digest| request_digest == digest)
+            {
+                failure(GceReplyFailure::ReplyRequestDigest);
                 return Err(SourceError::Invalid);
+            }
+            if code == CollectorFailure::Invalid {
+                failure(GceReplyFailure::CollectorDeclaredInvalid);
             }
             Err(code.error())
         }
@@ -735,6 +941,52 @@ pub(crate) fn test_corroborate_runtime_capture(
     window: CaptureWindow,
     now: u64,
 ) -> Result<GceCapture, SourceError> {
+    let config = test_runtime_config(issued, pinned_config)?;
+    test_verify_runtime_reply(issued, config, kernel, window, now)?.corroborate_runtime(
+        issued,
+        pinned_config,
+        input,
+        now,
+    )
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) async fn test_capture_gce_source(
+    issued: &IssuedObservation,
+    pinned_config: &[u8],
+    cancel: &CancellationToken,
+) -> Result<GceCapture, SourceError> {
+    use crate::domain::now;
+
+    let config = test_runtime_config(issued, pinned_config)?;
+    let [case] = issued.request.cases.as_slice() else {
+        return Err(SourceError::Invalid);
+    };
+    let binding = config
+        .runtime_unix
+        .iter()
+        .find(|binding| binding.matches(&case.address))
+        .ok_or(SourceError::Unsupported)?;
+    let sent_at = now();
+    let started = std::time::Instant::now();
+    let kernel = super::runtime_unix::collect(&binding.selection, cancel)?;
+    let window = CaptureWindow {
+        sent_at,
+        received_at: now(),
+        elapsed_millis: started
+            .elapsed()
+            .as_millis()
+            .try_into()
+            .map_err(|_| SourceError::Limit)?,
+    };
+    test_verify_runtime_reply(issued, config, &kernel, window, now())
+}
+
+#[cfg(test)]
+fn test_runtime_config(
+    issued: &IssuedObservation,
+    pinned_config: &[u8],
+) -> Result<CollectorConfig, SourceError> {
     if pinned_config.len() > 65536 {
         return Err(SourceError::Limit);
     }
@@ -744,6 +996,17 @@ pub(crate) fn test_corroborate_runtime_capture(
     let config: CollectorConfig =
         serde_json::from_slice(pinned_config).map_err(|_| SourceError::Invalid)?;
     config.validate_request(issued)?;
+    Ok(config)
+}
+
+#[cfg(test)]
+fn test_verify_runtime_reply(
+    issued: &IssuedObservation,
+    config: CollectorConfig,
+    kernel: &super::runtime_unix::LinuxUnixSocketCapture,
+    window: CaptureWindow,
+    now: u64,
+) -> Result<GceCapture, SourceError> {
     let [case] = issued.request.cases.as_slice() else {
         return Err(SourceError::Invalid);
     };
@@ -765,6 +1028,7 @@ pub(crate) fn test_corroborate_runtime_capture(
         started_at: window.sent_at,
         finished_at: window.received_at,
         route_denials: vec![],
+        c3_direct: None,
         kernel_probes: vec![],
         unix_probes: vec![RuntimeUnixRecord {
             context,
@@ -782,20 +1046,114 @@ pub(crate) fn test_corroborate_runtime_capture(
             postgres: None,
         }],
     };
-    verify_reply(issued, reply, window, &keys, now)?.corroborate_runtime(
+    let bytes = serde_json::to_vec(&CollectorResponse::Success {
+        reply: Box::new(reply),
+    })
+    .map_err(|_| SourceError::Invalid)?;
+    verify_reply(
         issued,
-        pinned_config,
-        input,
+        decode_reply(&bytes, issued, |_| {})?,
+        window,
+        &keys,
         now,
     )
 }
 
-fn verify_reply(
+#[cfg(test)]
+pub(in crate::adapters::source) fn test_capture_postgres(
+    issued: &IssuedObservation,
+    config: &CollectorConfig,
+) -> GceCapture {
+    test_capture_postgres_at(issued, config, 110, 115)
+}
+
+#[cfg(test)]
+pub(in crate::adapters::source) fn test_capture_postgres_at(
+    issued: &IssuedObservation,
+    config: &CollectorConfig,
+    sent_at: u64,
+    finished_at: u64,
+) -> GceCapture {
+    let (_, mut reply) = tests::reply(issued, config, DiagnosticOutcome::PostgresObserved);
+    let (keys, token) = super::jwt::test_identity_at(issued, sent_at, sent_at, |_| {});
+    reply.identity_token = token;
+    reply.started_at = sent_at;
+    reply.finished_at = finished_at;
+    let (_, _, mut diagnostic) = super::postgres::tests::sample();
+    let case = &issued.request.cases[0];
+    diagnostic.case_id = case.id.clone();
+    diagnostic.started_at = finished_at;
+    diagnostic.finished_at = finished_at;
+    let pg = diagnostic.postgres.as_mut().unwrap();
+    pg.credential_identity = issued
+        .snapshot
+        .gce()
+        .unwrap()
+        .native_identity
+        .service_account
+        .clone();
+    let catalog = pg.catalog.as_mut().unwrap();
+    catalog.session_user = case.address.db_identity.clone();
+    catalog.current_user = case.address.db_identity.clone();
+    reply.diagnostics = vec![diagnostic];
+    verify_reply(
+        issued,
+        reply,
+        CaptureWindow {
+            sent_at,
+            received_at: finished_at,
+            elapsed_millis: (finished_at - sent_at) * 1000,
+        },
+        &keys,
+        finished_at + 1,
+    )
+    .unwrap()
+}
+#[cfg(test)]
+pub(in crate::adapters::source) fn test_admit_capture(
+    ledger: &mut impl EvidenceLedger,
+    archive: &mut impl EvidenceArchive,
+    issued: &IssuedObservation,
+    mut capture: GceCapture,
+    now: u64,
+) -> EvidenceAdmission {
+    struct Clock(u64);
+    impl crate::core::ports::EvidenceClock for Clock {
+        fn now(&self) -> u64 {
+            self.0
+        }
+    }
+    crate::core::admission::accept_evidence(
+        ledger,
+        archive,
+        &mut capture.verifier,
+        &issued.request.request_id,
+        &capture.bundle,
+        &capture.payloads,
+        capture.window,
+        &Clock(now),
+    )
+    .unwrap()
+}
+
+#[cfg(test)]
+pub(super) fn verify_reply(
     i: &IssuedObservation,
     reply: CollectorReply,
     window: CaptureWindow,
     keys: &GoogleSigningKeys,
     now: u64,
+) -> Result<GceCapture, SourceError> {
+    verify_reply_traced(i, reply, window, keys, now, |_| {})
+}
+
+fn verify_reply_traced(
+    i: &IssuedObservation,
+    reply: CollectorReply,
+    window: CaptureWindow,
+    keys: &GoogleSigningKeys,
+    now: u64,
+    identity_failure: impl FnMut(IdentityVerificationFailure),
 ) -> Result<GceCapture, SourceError> {
     if now >= i.request.expires_at {
         return Err(SourceError::RequestExpired);
@@ -819,7 +1177,19 @@ fn verify_reply(
     {
         return Err(SourceError::ContextUnverified);
     }
-    let identity = keys.verify(&reply.identity_token, i, now)?;
+    let identity = keys.verify_traced(&reply.identity_token, i, now, identity_failure)?;
+    if let Some(record) = &reply.c3_direct {
+        record.validate(i, reply.started_at, reply.finished_at)?;
+        if !reply.route_denials.is_empty()
+            || !reply.kernel_probes.is_empty()
+            || !matches!(reply.diagnostics.as_slice(), [d]
+                if d.case_id == super::c3_direct::CASE_ID
+                    && d.outcome == DiagnosticOutcome::UnsupportedCase
+                    && d.connection.is_none())
+        {
+            return Err(SourceError::Invalid);
+        }
+    }
     super::route_denial::validate_observations(i, &reply.diagnostics, &reply.route_denials)?;
     let mut seen = std::collections::BTreeSet::new();
     for d in &reply.diagnostics {
@@ -941,6 +1311,8 @@ fn verify_reply(
         diagnostics: &'a [CaseDiagnostic],
         #[serde(skip_serializing_if = "Vec::is_empty")]
         route_denials: &'a Vec<super::route_denial::GcpRouteObservation>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        c3_direct: &'a Option<super::c3_direct::Record>,
         #[serde(skip_serializing_if = "Vec::is_empty")]
         kernel_probes: &'a Vec<super::origin::HostKernelProbeRecord>,
         #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -961,6 +1333,7 @@ fn verify_reply(
         signing_key_id: &identity.signing_key_id,
         diagnostics: &reply.diagnostics,
         route_denials: &reply.route_denials,
+        c3_direct: &reply.c3_direct,
         kernel_probes: &reply.kernel_probes,
         unix_probes: &reply.unix_probes,
     })
@@ -1362,7 +1735,7 @@ pub(super) mod tests {
             elapsed_millis: 5000,
         }
     }
-    fn reply(
+    pub(in crate::adapters::source) fn reply(
         i: &IssuedObservation,
         config: &CollectorConfig,
         outcome: DiagnosticOutcome,
@@ -1388,6 +1761,7 @@ pub(super) mod tests {
             started_at: 110,
             finished_at: 115,
             route_denials: vec![],
+            c3_direct: None,
             kernel_probes: vec![],
             unix_probes: vec![],
             diagnostics: vec![CaseDiagnostic {
@@ -1616,11 +1990,27 @@ pub(super) mod tests {
         assert_registered_witness_join(selection, wire);
     }
 
+    #[test]
+    fn replacement_witness_requires_registered_request_scope_and_generation() {
+        let (selection, wire) = super::super::runtime_unix::fixture_separate_users();
+        assert_witness_join(selection, wire, true);
+    }
+
     pub(in crate::adapters::source) fn assert_registered_witness_join(
         selection: super::super::runtime_unix::RuntimeUnixSelection,
         wire: super::super::runtime_unix::LinuxUnixSocketCaptureWire,
     ) {
-        use super::super::runtime_witness::{RuntimeWitnessPolicy, Statement};
+        assert_witness_join(selection, wire, false);
+    }
+
+    fn assert_witness_join(
+        selection: super::super::runtime_unix::RuntimeUnixSelection,
+        wire: super::super::runtime_unix::LinuxUnixSocketCaptureWire,
+        replacement: bool,
+    ) {
+        use super::super::runtime_witness::{
+            RuntimeWitnessPolicy, RuntimeWitnessReplacement, Statement,
+        };
         use crate::core::policy::RouteKind;
         use crate::core::runtime_binding::RuntimeCaptureContext;
         use crate::core::runtime_cutover::*;
@@ -1655,6 +2045,11 @@ pub(super) mod tests {
             active_generation: 2,
             credential_binding_digest: "2".repeat(64),
             not_before: 101,
+            replacement: replacement.then(|| RuntimeWitnessReplacement {
+                request_id: issued.request.request_id.clone(),
+                bundle_digest: "4".repeat(64),
+                active_generation: 3,
+            }),
         };
         config.runtime_unix.push(RuntimeUnixBinding {
             target_id: case.address.target_id.clone(),
@@ -1665,11 +2060,28 @@ pub(super) mod tests {
             witnesses: Some(policy.clone()),
         });
         let config_bytes = serde_json::to_vec(&config).unwrap();
+        assert_eq!(
+            serde_json::to_value(&policy)
+                .unwrap()
+                .get("replacement")
+                .is_some(),
+            replacement
+        );
         issued.snapshot.gce_mut().unwrap().collector_config_digest =
             crate::config::hash_bytes(&config_bytes);
         issued.request.source.revision_digest = issued.snapshot.revision_digest().unwrap();
         issued.request.cases[0].address.source = issued.request.source.snapshot_ref();
         let case = &issued.request.cases[0];
+        if replacement {
+            let mut other = issued.clone();
+            other.request.request_id = "different-runtime-request".into();
+            let selected = config.runtime_unix[0]
+                .cutover_intent(&other, &other.request.cases[0])
+                .unwrap();
+            assert_eq!(selected.selection().bundle_digest, policy.bundle_digest);
+            assert_eq!(selected.selection().previous_generation, 1);
+            assert_eq!(selected.selection().active_generation, 2);
+        }
         let context = RuntimeCaptureContext::for_case(&issued, case).unwrap();
         let session = PostgresSessionIdentity {
             database: case.address.target.engine_binding.database.clone(),
@@ -1678,15 +2090,19 @@ pub(super) mod tests {
             backend_started_at_micros: 106_000_000,
         };
         let switch = PoolSwitchLink {
-            previous_generation: 1,
-            active_generation: 2,
+            previous_generation: if replacement { 2 } else { 1 },
+            active_generation: if replacement { 3 } else { 2 },
             checkout_sequence: 1,
             switched_at: 107,
             checked_out_at: 108,
         };
         let candidate = RuntimeCutoverCandidate {
             context: context.clone(),
-            bundle_digest: policy.bundle_digest.clone(),
+            bundle_digest: if replacement {
+                "4".repeat(64)
+            } else {
+                policy.bundle_digest.clone()
+            },
             app: AppSessionLink {
                 process: peer.application.process.clone(),
                 socket_fd: peer.application.socket_fd,
@@ -1722,30 +2138,28 @@ pub(super) mod tests {
                 credential_binding_digest: policy.credential_binding_digest.clone(),
             },
         };
-        let pool = Statement {
+        let mut pool = Statement {
             context: context.clone(),
             observed_at: 109,
             valid_until: 139,
             observation: NativePoolUseObservation {
                 application: peer.application,
-                bundle_digest: policy.bundle_digest,
+                bundle_digest: candidate.bundle_digest.clone(),
                 switch,
             },
         };
-        for bad in [false, true] {
+        let verify = |candidate: &RuntimeCutoverCandidate,
+                      pool: &Statement<NativePoolUseObservation>,
+                      bad| {
             let input = serde_json::to_vec(&serde_json::json!({
                 "candidate": candidate,
                 "connector": signed(if bad { &pool_key } else { &connector_key }, b"veil-db-guard/k11/connector/v1\0", &connector),
                 "pool": signed(&pool_key, b"veil-db-guard/k11/pool/v1\0", &pool),
             })).unwrap();
-            let result = test_corroborate_runtime_capture(
-                &issued,
-                &config_bytes,
-                &kernel,
-                &input,
-                window(),
-                116,
-            );
+            test_corroborate_runtime_capture(&issued, &config_bytes, &kernel, &input, window(), 116)
+        };
+        for bad in [false, true] {
+            let result = verify(&candidate, &pool, bad);
             if bad {
                 assert!(matches!(result, Err(SourceError::IdentityUnverified)));
                 continue;
@@ -1768,6 +2182,23 @@ pub(super) mod tests {
                     .valid_until,
                 139
             );
+        }
+        if replacement {
+            let mut candidate = candidate;
+            candidate.bundle_digest = policy.bundle_digest;
+            pool.observation.bundle_digest = candidate.bundle_digest.clone();
+            assert!(matches!(
+                verify(&candidate, &pool, false),
+                Err(SourceError::ContextUnverified)
+            ));
+            candidate.bundle_digest = "4".repeat(64);
+            pool.observation.bundle_digest = candidate.bundle_digest.clone();
+            candidate.switch.active_generation = 4;
+            pool.observation.switch = candidate.switch.clone();
+            assert!(matches!(
+                verify(&candidate, &pool, false),
+                Err(SourceError::ContextUnverified)
+            ));
         }
     }
 
@@ -2111,17 +2542,30 @@ pub(super) mod tests {
                 code,
             })
             .unwrap();
-            assert!(matches!(decode_reply(&bytes,&i),Err(e) if e==error));
+            assert!(matches!(decode_reply(&bytes, &i, |_| unreachable!()), Err(e) if e == error));
         }
-        let bytes = serde_json::to_vec(&CollectorResponse::Failure {
-            request_digest: "f".repeat(64),
-            code: CollectorFailure::ContextUnverified,
-        })
-        .unwrap();
-        assert!(matches!(
-            decode_reply(&bytes, &i),
-            Err(SourceError::Invalid)
-        ));
+        let invalid = |digest| {
+            serde_json::to_vec(&CollectorResponse::Failure {
+                request_digest: digest,
+                code: CollectorFailure::Invalid,
+            })
+            .unwrap()
+        };
+        for (bytes, expected) in [
+            (b"invalid JSON".to_vec(), GceReplyFailure::ReplyJson),
+            (invalid("f".repeat(64)), GceReplyFailure::ReplyRequestDigest),
+            (
+                invalid(i.request.digest().unwrap()),
+                GceReplyFailure::CollectorDeclaredInvalid,
+            ),
+        ] {
+            let mut details = Vec::new();
+            assert!(matches!(
+                decode_reply(&bytes, &i, |failure| details.push(failure)),
+                Err(SourceError::Invalid)
+            ));
+            assert_eq!(details, [expected]);
+        }
     }
     #[test]
     fn ssh_arguments_have_fixed_command_pinned_key_and_no_ambient_auth_or_forwarding() {
@@ -2272,6 +2716,7 @@ pub(super) mod tests {
                 proxy_sha256: "f".repeat(64),
                 collect_connect_denial_audit: mode == AdmissionMode::PostgresDenied,
                 collect_iam_inventory: mode == AdmissionMode::PostgresInventory,
+                c3_public_connector: None,
             });
             config.endpoints[0].generation_digest = fixture.request.cases[0]
                 .address

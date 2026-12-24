@@ -31,6 +31,10 @@ pub enum GuardError {
     SourceEvidenceNotReady,
     #[error("STORAGE_FAILED: local storage operation failed")]
     StorageFailed,
+    #[error("STORAGE_FAILED: output directory already exists; choose a new output path")]
+    OutputAlreadyExists,
+    #[error("STORAGE_FAILED: output parent directory does not exist; create it first")]
+    OutputParentMissing,
     #[error("EVIDENCE_INCOMPATIBLE: malformed, incomplete, or incompatible evidence")]
     EvidenceIncompatible,
     #[error("PERMISSION_REQUIRED: an explicit operation permission is required")]

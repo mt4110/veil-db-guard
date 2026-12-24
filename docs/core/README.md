@@ -1,26 +1,14 @@
 # DB接続保護の基幹設計
 
-2026-11-03最終引継ぎ: [K10共通基盤のL受入とK11着手条件](k10-k11-handoff.md)を参照します。root probe/過去ログ/限定IAMの保証scopeを固定し、個別profileのUnknown・未対応は維持しました。その後、[K11-Aの詳細設計とprocess/socket部分実装](k11-a-runtime-binding-design.md)へ進みました。実session・認証・TLS・pool結合は未完了で、RuntimeBindingはUnknownのままです。以下は前チェックポイントの記録です。
+既存DBを使い続けながら、アプリの接続経路を切り替え、不要な接続を制限する設計です。計画、設定変更の受付、実際の接続結果を分けて扱います。
 
-2026-11-03継続更新: [管理TLS境界と拒否層の設計・実装](k10-trust-and-denial-design.md)へ進みました。旧厳密TLS契約と未対応範囲は維持します。以下は以前の設計・検証の記録です。
+- 使い方は[既存DB保護のローカル手順](local-usage.md)。
+- 変更の承認と再開は[操作台帳](operation-ledger.md)。
+- アプリが使った接続の確認は[K11の作業設計](k11-work-plan.md)。
+- GCPで追加したIAM権限の取り消しは[K12の限定補償](k12-owned-compensation.md)。
+- AWS標準手順とVeilの比較は[RDS PostgreSQLの直通閉鎖と監査証拠の保存](aws-postgres-closure-audit-design.md)。
 
-K10残producer更新: [GCP connect拒否・関連IAM/Pending・MySQL named ACL不在・AWS TLS観測限界](k10-producer-gaps.md)を参照します。限定profileを実装し、元の全provider/全拒否層要求の残差は維持します。
-
-K10更新: [EC2 source・PG/MySQL取得とGCP/AWS実行接続](k10-native-source-execution.md)まで実装しました。A〜Fの初期接続が一巡し、sourceを確認した部分状態を評価・実行へ接続します。native拒否recipe、backend TLS/完全なIAM inventory、K11 runtime等の不足はUnknownとして残し、全profileの防御成立は宣言しません。実クラウド・SSH・DB操作は行っていません。
-
-K09更新: 要求別の事前判定と、操作完了・保護未評価の区別を実装・ローカル検証しました。[現在の判定・CLI・残るK10の境界](k09-qualification.md)を参照します。追加フィジビリティ・実クラウド操作は行っていません。
-
-設計照合: K01〜K08は限定した初期実装が一巡しています。全体設計には残作業があり、[現在地・根拠・次の基幹実装](design-implementation-audit.md)へ整理しました。K09の事前判定・根拠範囲と完了表示は実装・L検証済みです。現在の残差はK10の追加producerとK11以降です。
-
-K08更新: PostgreSQLのGCP/AWS対応を維持し、既存AWS RDS MySQL 8.0.43／専用Proxyのアダプターを追加しました。[現在の組合せ・CLI・部分失敗と未確認の境界](k08-mysql.md)を参照します。実クラウド・実DBへの操作は行っていません。
-
-K07更新: 既存RDS PostgreSQL／専用RDS Proxy向けのコードとローカル検証を追加しました。[現在の対応・操作・効果待ちの境界](k07-aws.md)を参照します。実AWS操作やworkload sourceに束縛した直通拒否の確認は行っていません。
-
-K06更新: 状態評価、限定reconcile/recover、Deny更新、所有IAM/SQL差分の回収、DB login停止を実装・ローカル検証しました。[使い方・完了範囲・残る制限](k06-lifecycle.md)を参照します。cloud/実DBの操作は行っていません。
-
-設計日: 2026-11-02。フィジビリティ確認を区切り、既存DBへ保護を導入し、維持・変更・回収できる製品の基幹を定義します。初回は設計文書と作業分割を作成し、以下を採用設計としました。
-
-継続実装: K01〜K04に加え、依存整理とK05のGCP/PG native executor、限定SQL、binding/handoff、切替後の直通制限を実装し、ローカルで検証しました。単一クレートを維持し、coreからSQLite/provider/CLIへの依存を除去しています。[K05の現在地と制限](k05-native.md)を参照します。K06の限定lifecycleも実装済みです。実環境での適用と、旧Allowへ戻す補償は未確認・未実装です。追加フィジビリティ・クラウド操作は行っていません。
+現在の実装状況は[タスク一覧](../tasks.md)を参照してください。以下は設計の全体像です。
 
 ## 1. 目的と利用者の成果
 

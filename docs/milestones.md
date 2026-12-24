@@ -1,5 +1,9 @@
 # マイルストーン
 
+K12の限定補償まで実装・ローカル検証済みです。各作業の現在地は[タスク一覧](tasks.md)を参照してください。以下は設計段階ごとの到達点と当時の判断を残した記録です。
+
+## 過去の更新記録
+
 K11更新。Unix peer観測、GCP PostgreSQL管理poolの世代切替、証拠受入の照合契約と復旧gate、AWS PostgreSQL/MySQLのアプリ接続をローカル検証しました。実アプリ接続のIAM/TLS・pool利用を独立して確認する資料が揃うまでRuntimeBindingはUnknownです。[実装・検証範囲](core/k11-work-plan.md#unix-peerpool切替受入の接続)
 
 K11-A更新：詳細設計とprocess/socket部分の生成・受入・共通state接続をローカル検証しました（652成功・実DB2件ignored）。[証拠と未完了の境界](core/k11-a-runtime-binding-design.md#10-今回のローカル検証結果)を参照します。完全なRuntimeBindingはB/Cの実session・pool結合待ちです。
@@ -32,6 +36,18 @@ GCPフィジビリティとCLI実機確認を区切り、追加試験をせず�
 | C5 | AWS PostgreSQL、次にMySQLへ拡張できる | K07,K08 | AWS PGはK07、AWS MySQLはK08で実装・L検証済。実導入は未確認 |
 
 C系列の開始に、旧AWS M3の追加実験は要求しません。C4の状態・維持・失効・限定復旧までコードとローカル検証を進めました。[K05の制限](core/k05-native.md)を明示し、production導入・公開の完了とは分けます。以下M系列は過去のAWS計画と実装記録として条件を保持し、未完了を完了へ変更しません。
+
+## C3の製品受入
+
+ローカルHBAの限定受入は、実機で閉鎖・別承認の復旧・再閉鎖・稼働中Pass・停止状態再取得後Unknownまで完了しました。続編で判定整合と実poolアプリのローカル連携、C3-D3の計画/別承認・commit結果確定・訓練区間受入を実装・実DB検証しました。[C3-D4](core/c3-d4-hp-pool-recovery.md)では閉鎖を維持したアプリ側故障復旧をhp-ubuntuの専用環境で実機受入しました。GCP構成の受入は未完了です。[現在の設計照合と次の順序](core/c3-local-acceptance-audit.md)を参照してください。
+
+最初の一構成では、既存の非本番GCP PostgreSQLで、稼働中の正規アプリを維持したままVeilが不要な直通接続を閉じ、別承認の復旧訓練と再閉鎖まで通すことを合格とします。K05の実装・ローカル検証は済んでおり、この一連の製品受入は未実証です。[導入設計](core/existing-db-acceptance.md) · [受入タスク](tasks.md#c3の製品受入)
+
+## C6 マイグレーション後の接続保護確認
+
+検証環境で既存のマイグレーションツールを使って変更を適用し、合成シードを投入したあと、Veil DB Guardで正規接続の成功と禁止経路の拒否を確認できるようにします。最初の対象はPostgreSQLの検証環境1つです。
+
+完了条件は、同じ変更に対応する適用・シードの結果と両方の接続観測がそろい、終了してよいかを判断できることです。禁止経路が通れば不合格とし、タイムアウトだけなど根拠が足りない場合は `Unknown` として作業完了を保留します。[K13のタスク](tasks.md#k13-マイグレーション後の接続保護確認)と[RunBook](migration-verification-runbook.md)を参照してください。専用ローカルPostgreSQL 17.7で合格・不合格・Unknownを検証しました。
 
 ## 既存AWS系列
 

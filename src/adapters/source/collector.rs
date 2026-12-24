@@ -39,14 +39,21 @@ pub async fn run_collector_stdio(cancel: CancellationToken) -> Result<(), Source
         }
     }
     .map_err(|_| SourceError::Invalid)?;
+    write_reply(&bytes).await
+}
+
+async fn write_reply(bytes: &[u8]) -> Result<(), SourceError> {
     if bytes.len() > MAX_REPLY_BYTES {
         return Err(SourceError::Limit);
     }
-    tokio::io::stdout()
-        .write_all(&bytes)
+    let mut stdout = tokio::io::stdout();
+    stdout
+        .write_all(bytes)
         .await
         .map_err(|_| SourceError::Unavailable)?;
-    Ok(())
+    // Tokio queues the write on a blocking thread. Wait for it before the
+    // CLI exits, which can terminate the thread with the reply still queued.
+    stdout.flush().await.map_err(|_| SourceError::Unavailable)
 }
 
 async fn response_for_request(
@@ -136,6 +143,8 @@ async fn collect(
     let token = metadata_identity(&jwt::audience(i)?, cancel).await?;
     let mut diagnostics = vec![];
     let mut route_denials = vec![];
+    #[allow(unused_mut)]
+    let mut c3_direct = None;
     let mut kernel_probes = vec![];
     let mut unix_probes = vec![];
     for c in &i.request.cases {
@@ -220,6 +229,17 @@ async fn collect(
                 Err(SourceError::Cancelled) => return Err(SourceError::Cancelled),
                 Err(error) => d.runtime_failure = Some(CollectorFailure::from_error(error)),
             }
+            d.finished_at = crate::domain::now();
+            diagnostics.push(d);
+            continue;
+        }
+        if c.id == super::c3_direct::CASE_ID {
+            #[cfg(target_os = "linux")]
+            {
+                let binding = config.c3_direct.as_ref().ok_or(SourceError::Invalid)?;
+                c3_direct = Some(super::c3_direct::collect(binding, budget, cancel).await?);
+            }
+            // C3 comparison samples do not participate in native denial.
             d.finished_at = crate::domain::now();
             diagnostics.push(d);
             continue;
@@ -362,6 +382,7 @@ async fn collect(
         finished_at: crate::domain::now(),
         diagnostics,
         route_denials,
+        c3_direct,
         kernel_probes,
         unix_probes,
     })
@@ -369,6 +390,16 @@ async fn collect(
 
 #[cfg(unix)]
 pub(super) fn root_file(path: &Path, max: usize) -> Result<Vec<u8>, SourceError> {
+    read_root_file(path, max, false)
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn private_root_file(path: &Path, max: usize) -> Result<Vec<u8>, SourceError> {
+    read_root_file(path, max, true)
+}
+
+#[cfg(unix)]
+fn read_root_file(path: &Path, max: usize, private: bool) -> Result<Vec<u8>, SourceError> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     let mut f = std::fs::OpenOptions::new()
         .read(true)
@@ -378,7 +409,7 @@ pub(super) fn root_file(path: &Path, max: usize) -> Result<Vec<u8>, SourceError>
     let m = f.metadata().map_err(|_| SourceError::Unavailable)?;
     if !m.is_file()
         || m.uid() != 0
-        || m.mode() & 0o022 != 0
+        || m.mode() & if private { 0o077 } else { 0o022 } != 0
         || m.len() > max as u64
         || m.nlink() != 1
     {
@@ -875,6 +906,48 @@ pub(super) fn metadata_body(bytes: &[u8]) -> Result<Vec<u8>, SourceError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn collector_reply_reaches_stdout_before_exit() {
+        const SIZE_ENV: &str = "VDG_TEST_COLLECTOR_REPLY_SIZE";
+        if let Ok(size) = std::env::var(SIZE_ENV) {
+            let size: usize = size.parse().unwrap();
+            let bytes = serde_json::to_vec(&"x".repeat(size)).unwrap();
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .max_blocking_threads(1)
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                // Hold the writer thread until the reply path waits for IO.
+                let (release, blocked) = std::sync::mpsc::channel();
+                let (started, ready) = tokio::sync::oneshot::channel();
+                tokio::task::spawn_blocking(move || {
+                    started.send(()).unwrap();
+                    blocked.recv().unwrap();
+                });
+                ready.await.unwrap();
+                tokio::spawn(async move { release.send(()).unwrap() });
+                write_reply(&bytes).await.unwrap();
+                std::process::exit(0);
+            });
+        }
+        let module = module_path!().split_once("::").unwrap().1;
+        let test = format!("{module}::collector_reply_reaches_stdout_before_exit");
+        for size in [128, MAX_REPLY_BYTES - 2] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &test, "--nocapture", "--quiet"])
+                .env(SIZE_ENV, size.to_string())
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            let expected = serde_json::to_vec(&"x".repeat(size)).unwrap();
+            assert!(
+                output.stdout.ends_with(&expected),
+                "collector reply missing or truncated at {size} bytes"
+            );
+        }
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn failed_bound_probe_requires_real_kernel_reservation_or_fails_closed() {
@@ -1091,6 +1164,7 @@ mod pg_config_tests {
             proxy_sha256: "a".repeat(64),
             collect_connect_denial_audit: false,
             collect_iam_inventory: false,
+            c3_public_connector: None,
         });
         assert!(config.validate_request(&i).is_err());
         config.schema_version = 2;

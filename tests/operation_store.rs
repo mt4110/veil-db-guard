@@ -1043,3 +1043,227 @@ fn owned_iam_recover_cli_creates_an_approved_but_undispatched_operation() {
         StepState::Prepared
     );
 }
+
+#[test]
+fn connector_comparison_uses_cli_approval_and_lease_but_cloud_sql_done_is_unattributed() {
+    use serde_json::{Value, json};
+    use veil_db_guard::{
+        adapters::deployment::gcp::{
+            connector_change::{Adapter, Api, PatchError},
+            generation_fingerprint,
+        },
+        operation_store::connector_change::{Action, Approval, Change, CliFence, Provider, State},
+    };
+
+    struct CloudSqlFixture {
+        writes: usize,
+    }
+    impl Api for CloudSqlFixture {
+        fn get(&mut self, path: &str) -> Result<Value, StoreError> {
+            if path.ends_with("/operations/patch-1") {
+                return Ok(
+                    json!({"name":"patch-1","targetProject":"vdg-example-000000",
+                    "targetId":"billing-postgres","operationType":"UPDATE","status":"DONE"}),
+                );
+            }
+            assert_eq!(
+                path,
+                "/v1/projects/vdg-example-000000/instances/billing-postgres"
+            );
+            Ok(
+                json!({"project":"vdg-example-000000","name":"billing-postgres","createTime":"2026-11-01T00:00:00Z",
+                "settings":{"settingsVersion":if self.writes==0 {"1"} else {"2"},
+                "connectorEnforcement":if self.writes==0 {"NOT_REQUIRED"} else {"REQUIRED"},
+                "databaseFlags":[]}}),
+            )
+        }
+        fn patch(&mut self, path: &str, body: &Value) -> Result<Value, PatchError> {
+            assert_eq!(
+                path,
+                "/v1/projects/vdg-example-000000/instances/billing-postgres"
+            );
+            assert_eq!(
+                *body,
+                json!({"settings":{"settingsVersion":"1","connectorEnforcement":"REQUIRED"}})
+            );
+            self.writes += 1;
+            self.get("/v1/projects/vdg-example-000000/operations/patch-1")
+                .map_err(|_| PatchError::Unknown)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ledger.sqlite");
+    let out = dir.path().join("plan");
+    let policy_path = dir.path().join("policy.json");
+    let mut policy = parse_policy(include_str!("../examples/core-policy.yaml")).unwrap();
+    let target = &mut policy.targets[0];
+    assert_eq!(
+        target.resource.native_id,
+        "projects/vdg-example-000000/instances/billing-postgres"
+    );
+    target.resource.generation_fingerprint = Some(generation_fingerprint(
+        &target.placement.account_id,
+        "billing-postgres",
+        "2026-11-01T00:00:00Z",
+    ));
+    let target_id = target.resource.native_id.clone();
+    std::fs::write(&policy_path, serde_json::to_vec(&policy).unwrap()).unwrap();
+    let guard = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_veil-db-guard"))
+            .arg("guard")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let planned = guard(&[
+        "plan",
+        "--policy",
+        policy_path.to_str().unwrap(),
+        "--out",
+        out.to_str().unwrap(),
+    ]);
+    assert_eq!(planned.status.code(), Some(3), "{planned:?}");
+    let ledger = path.to_str().unwrap();
+    let approved = guard(&[
+        "approve",
+        "--ledger",
+        ledger,
+        "--plan-run",
+        out.to_str().unwrap(),
+        "--approval-id",
+        "close-approval",
+        "--approver",
+        "operator",
+        "--execution-identity",
+        "runner",
+    ]);
+    assert!(approved.status.success(), "{approved:?}");
+    let begun = guard(&[
+        "begin",
+        "--ledger",
+        ledger,
+        "--approval-id",
+        "close-approval",
+        "--operation-id",
+        "cli-close",
+        "--request-id",
+        "cli-request",
+        "--execution-identity",
+        "runner",
+    ]);
+    assert_eq!(begun.status.code(), Some(3), "{begun:?}");
+    let mut store = OperationStore::open_existing(&path).unwrap();
+    let now = veil_db_guard::domain::now();
+    let lease = store
+        .acquire_leases("cli-close", "worker", now, 30)
+        .unwrap();
+    let fence = CliFence {
+        operation_id: "cli-close",
+        execution_identity: "runner",
+        lease: &lease,
+    };
+    let mut provider = Adapter {
+        api: CloudSqlFixture { writes: 0 },
+    };
+    let change = Change {
+        id: "connector-close".into(),
+        before: provider.read(&target_id).unwrap(),
+        target: target_id,
+        action: Action::Close,
+    };
+    let forged = Approval {
+        id: "close-approval".into(),
+        change_digest: change.digest().unwrap(),
+        expires_at: now + 100,
+    };
+    assert_eq!(
+        store.dispatch_fenced_connector_change(
+            &change,
+            &forged,
+            &fence,
+            &mut || now,
+            &mut provider
+        ),
+        Err(StoreError::Approval)
+    );
+    let change_path = dir.path().join("connector-change.json");
+    std::fs::write(&change_path, serde_json::to_vec(&change).unwrap()).unwrap();
+    let issue_args = [
+        "approve-connector-change",
+        "--ledger",
+        ledger,
+        "--operation",
+        "cli-close",
+        "--execution-identity",
+        "runner",
+        "--change",
+        change_path.to_str().unwrap(),
+    ];
+    let issued = guard(&issue_args);
+    assert!(issued.status.success(), "{issued:?}");
+    assert_eq!(guard(&issue_args).stdout, issued.stdout);
+    let payload: Value = serde_json::from_slice(&issued.stdout).unwrap();
+    assert_eq!(payload["native_dispatch_available"], false);
+    let approval = Approval {
+        id: "close-approval".into(),
+        change_digest: change.digest().unwrap(),
+        expires_at: payload["connector_approval"]["expires_at"]
+            .as_u64()
+            .unwrap(),
+    };
+    let mut other = change.clone();
+    other.before.version += 1;
+    std::fs::write(&change_path, serde_json::to_vec(&other).unwrap()).unwrap();
+    assert!(!guard(&issue_args).status.success());
+    assert!(matches!(
+        store.dispatch_fenced_connector_change(
+            &change,
+            &approval,
+            &fence,
+            &mut || now + 30,
+            &mut provider
+        ),
+        Err(StoreError::Stale)
+    ));
+    assert_eq!(provider.api.writes, 0);
+    assert!(matches!(
+        store
+            .dispatch_fenced_connector_change(
+                &change,
+                &approval,
+                &fence,
+                &mut || now,
+                &mut provider
+            )
+            .unwrap()
+            .state,
+        State::Accepted { .. }
+    ));
+    assert_eq!(provider.read(&change.target).unwrap().version, 2);
+    drop(store);
+    let mut store = OperationStore::open_existing(&path).unwrap();
+    for _ in 0..2 {
+        assert!(matches!(
+            store
+                .resume_connector_change(&change.id, &mut provider)
+                .unwrap()
+                .state,
+            State::Unattributed { .. }
+        ));
+    }
+    assert!(matches!(
+        store
+            .dispatch_fenced_connector_change(
+                &change,
+                &approval,
+                &fence,
+                &mut || now,
+                &mut provider
+            )
+            .unwrap()
+            .state,
+        State::Unattributed { .. }
+    ));
+    assert_eq!(provider.api.writes, 1);
+}

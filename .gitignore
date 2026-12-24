@@ -4,3 +4,4 @@
 /.wrangler/
 *.pem
 *.key
+.DS_Store

@@ -26,6 +26,8 @@ pub const SOURCE_BOUND_ADAPTER_CONTRACT: &str = "source-bound-evaluation-v2";
 #[serde(rename_all = "snake_case")]
 pub enum EvaluationContract {
     SourceBoundV2,
+    /// Explicit local-controller archive trust; cannot authorize cloud operations.
+    LocalControllerHbaV2,
 }
 
 /// Layer choice is an approved requirement. Route denial is an independent
@@ -52,7 +54,8 @@ pub struct EvaluationPolicy {
 }
 impl EvaluationPolicy {
     pub(crate) fn validate(&self, policy: &PolicyRevision) -> Result<(), PolicyError> {
-        if self.denial_requirements.len() != policy.protection_profiles.len()
+        if self.contract != EvaluationContract::SourceBoundV2
+            || self.denial_requirements.len() != policy.protection_profiles.len()
             || self
                 .denial_requirements
                 .iter()
@@ -385,6 +388,7 @@ impl ObservationRequest {
             return Err(EvidenceError::Limit);
         }
         if self.schema_version != 1
+            || self.evaluation_contract != EvaluationContract::SourceBoundV2
             || !valid_id(&self.request_id)
             || !valid_id(&self.operation_id)
             || self.source_trust_epoch == 0

@@ -131,14 +131,100 @@ impl ConnectionBundle {
     }
 }
 
+fn default_pg_port(port: &u16) -> bool {
+    *port == 5432
+}
+
+/// Explicit local Unix PostgreSQL scope. This never represents a Cloud SQL
+/// connector, IAM login, TLS verification or a source-authenticated witness.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LocalConnectionBundle {
+    database: String,
+    identity: String,
+    target_generation: String,
+    pool_generation: u64,
+    #[serde(skip_serializing_if = "default_pg_port")]
+    socket_port: u16,
+}
+impl LocalConnectionBundle {
+    pub fn new(
+        database: String,
+        identity: String,
+        target_generation: String,
+        pool_generation: u64,
+    ) -> Result<Self, BindingError> {
+        if !crate::core::policy::valid_id(&database)
+            || !crate::core::policy::valid_id(&identity)
+            || !valid_hash(&target_generation)
+            || pool_generation == 0
+        {
+            return Err(BindingError::Invalid);
+        }
+        Ok(Self {
+            database,
+            identity,
+            target_generation,
+            pool_generation,
+            socket_port: 5432,
+        })
+    }
+    pub fn digest(&self) -> String {
+        super::hash(&("local-unix-postgres-pool-v1", self))
+    }
+    pub fn with_port(mut self, port: u16) -> Result<Self, BindingError> {
+        if port == 0 {
+            return Err(BindingError::Invalid);
+        }
+        self.socket_port = port;
+        Ok(self)
+    }
+    pub fn port(&self) -> u16 {
+        self.socket_port
+    }
+    pub fn scope_digest(&self) -> String {
+        if self.socket_port != 5432 {
+            return super::hash(&(
+                "local-unix-postgres-app-ported-v1",
+                &self.database,
+                &self.identity,
+                &self.target_generation,
+                self.socket_port,
+            ));
+        }
+
+        super::hash(&(
+            "local-unix-postgres-app-v1",
+            &self.database,
+            &self.identity,
+            &self.target_generation,
+        ))
+    }
+    pub fn generation(&self) -> u64 {
+        self.pool_generation
+    }
+    pub fn database(&self) -> &str {
+        &self.database
+    }
+    pub fn identity(&self) -> &str {
+        &self.identity
+    }
+    pub fn target_generation(&self) -> &str {
+        &self.target_generation
+    }
+}
+
 #[cfg(unix)]
 pub use unix::{
-    AppSession, PoolCheckout, ServerSessionSample, SessionPool, SessionSample, UnixConnectorAccess,
-    inspect_session_from_recovery,
+    AppSession, LocalSessionPool, PoolCheckout, ServerSessionSample, SessionPool, SessionSample,
+    UnixConnectorAccess, inspect_session_from_recovery,
 };
+
+#[cfg(target_os = "linux")]
+pub(crate) use unix::ReservedConnectorFd;
 
 #[cfg(unix)]
 mod unix {
+    pub mod gcp_recovery;
     use super::*;
     use std::{
         os::unix::fs::{FileTypeExt, MetadataExt},
@@ -154,8 +240,16 @@ mod unix {
     use tokio_postgres::{Client, NoTls};
     use tokio_util::sync::CancellationToken;
 
+    #[cfg(target_os = "linux")]
+    use crate::binding::gcp_connector_witness::replace_fd;
+    #[cfg(target_os = "linux")]
+    use std::{
+        os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd},
+        sync::atomic::{AtomicBool, Ordering},
+    };
+
     // Use simple protocol so no arbitrary application input enters this query.
-    const SESSION_SQL: &str = "SELECT pg_catalog.current_database(), session_user, current_user, pg_catalog.pg_backend_pid()::text, (SELECT ((extract(epoch FROM backend_start) * 1000000)::bigint)::text FROM pg_catalog.pg_stat_activity WHERE pid = pg_catalog.pg_backend_pid())";
+    pub(super) const SESSION_SQL: &str = "SELECT pg_catalog.current_database(), session_user, current_user, pg_catalog.pg_backend_pid()::text, (SELECT ((extract(epoch FROM backend_start) * 1000000)::bigint)::text FROM pg_catalog.pg_stat_activity WHERE pid = pg_catalog.pg_backend_pid())";
 
     /// Distinct connector account with controlled group access to its socket.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -187,6 +281,8 @@ mod unix {
         client: Client,
         task: JoinHandle<()>,
         sample: SessionSample,
+        #[cfg(target_os = "linux")]
+        _reserved_fd: Option<InstalledConnectorFd>,
     }
 
     impl Drop for AppSession {
@@ -195,6 +291,80 @@ mod unix {
         }
     }
 
+    /// Keep a real descriptor occupied from registration through observation.
+    /// The installed descriptor duplicates the PostgreSQL transport without
+    /// moving Tokio's registered I/O descriptor.
+    #[cfg(target_os = "linux")]
+    pub(crate) struct ReservedConnectorFd {
+        placeholder: OwnedFd,
+        slot: OwnedFd,
+        installed: AtomicBool,
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    type ReservedConnectorFd = std::convert::Infallible;
+
+    #[cfg(target_os = "linux")]
+    impl ReservedConnectorFd {
+        pub(crate) fn new() -> Result<Self, BindingError> {
+            let fd =
+                unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+            if fd < 0 {
+                return Err(BindingError::Pending);
+            }
+            // socket returned a fresh descriptor owned by this process.
+            let placeholder = unsafe { OwnedFd::from_raw_fd(fd) };
+            let slot = placeholder.try_clone().map_err(|_| BindingError::Pending)?;
+            Ok(Self {
+                placeholder,
+                slot,
+                installed: AtomicBool::new(false),
+            })
+        }
+
+        pub(crate) fn fd(&self) -> u32 {
+            self.slot.as_raw_fd() as u32
+        }
+
+        fn install(
+            self: &Arc<Self>,
+            stream: &UnixStream,
+        ) -> Result<InstalledConnectorFd, BindingError> {
+            if self.installed.swap(true, Ordering::AcqRel) {
+                return Err(BindingError::Pending);
+            }
+            // slot is owned for the entire lifetime, so dup3 only replaces
+            // our placeholder. Tokio continues to own and poll stream.
+            if replace_fd(stream.as_fd(), self.slot.as_fd()).is_err() {
+                self.installed.store(false, Ordering::Release);
+                return Err(BindingError::Pending);
+            }
+            Ok(InstalledConnectorFd(self.clone()))
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    struct InstalledConnectorFd(Arc<ReservedConnectorFd>);
+
+    #[cfg(target_os = "linux")]
+    impl Drop for InstalledConnectorFd {
+        fn drop(&mut self) {
+            let reserved = &self.0;
+            // Keep the slot occupied for the next lease. If replacing fails,
+            // leave the slot marked busy to prevent use of a stale endpoint.
+            if replace_fd(reserved.placeholder.as_fd(), reserved.slot.as_fd()).is_ok() {
+                reserved.installed.store(false, Ordering::Release);
+            }
+        }
+    }
+
+    struct SessionParameters {
+        digest: String,
+        generation: u64,
+        database: String,
+        identity: String,
+        socket_port: u16,
+    }
     impl AppSession {
         /// The application owns the socket directory and runs its configured
         /// IAM connector there. The connector handles credentials in memory.
@@ -203,13 +373,46 @@ mod unix {
             private_directory: &Path,
             cancel: &CancellationToken,
         ) -> Result<Self, BindingError> {
-            Self::connect_with_access(bundle, private_directory, None, cancel).await
+            Self::connect_with_access(bundle, private_directory, None, None, cancel).await
         }
 
         async fn connect_with_access(
             bundle: &ConnectionBundle,
             private_directory: &Path,
             access: Option<UnixConnectorAccess>,
+            reserved_fd: Option<&Arc<ReservedConnectorFd>>,
+            cancel: &CancellationToken,
+        ) -> Result<Self, BindingError> {
+            let parameters = SessionParameters {
+                digest: bundle.digest(),
+                generation: bundle.pool_generation,
+                database: bundle.profile.database.clone(),
+                identity: bundle.profile.database_identity.clone(),
+                socket_port: 5432,
+            };
+            Self::connect_parameters_selected(
+                &parameters,
+                private_directory,
+                access,
+                reserved_fd,
+                cancel,
+            )
+            .await
+        }
+        async fn connect_parameters(
+            parameters: &SessionParameters,
+            private_directory: &Path,
+            access: Option<UnixConnectorAccess>,
+            cancel: &CancellationToken,
+        ) -> Result<Self, BindingError> {
+            Self::connect_parameters_selected(parameters, private_directory, access, None, cancel)
+                .await
+        }
+        async fn connect_parameters_selected(
+            parameters: &SessionParameters,
+            private_directory: &Path,
+            access: Option<UnixConnectorAccess>,
+            reserved_fd: Option<&Arc<ReservedConnectorFd>>,
             cancel: &CancellationToken,
         ) -> Result<Self, BindingError> {
             let work = async {
@@ -219,7 +422,7 @@ mod unix {
                 if !private_directory.is_absolute() || !directory.is_dir() {
                     return Err(BindingError::Invalid);
                 }
-                let socket = private_directory.join(".s.PGSQL.5432");
+                let socket = private_directory.join(format!(".s.PGSQL.{}", parameters.socket_port));
                 let meta = std::fs::symlink_metadata(&socket).map_err(|_| BindingError::Pending)?;
                 if !meta.file_type().is_socket() {
                     return Err(BindingError::Invalid);
@@ -253,7 +456,7 @@ mod unix {
                 if peer.uid() != peer_uid {
                     return Err(BindingError::Invalid);
                 }
-                Self::connect_stream(bundle, stream, peer.uid()).await
+                Self::connect_stream(parameters, stream, peer.uid(), reserved_fd).await
             };
             tokio::select! {
                 biased;
@@ -264,12 +467,19 @@ mod unix {
         }
 
         async fn connect_stream(
-            bundle: &ConnectionBundle,
+            parameters: &SessionParameters,
             stream: UnixStream,
             connector_uid: u32,
+            _reserved_fd: Option<&Arc<ReservedConnectorFd>>,
         ) -> Result<Self, BindingError> {
             use std::os::fd::AsRawFd;
             let socket_fd = stream.as_raw_fd();
+            #[cfg(target_os = "linux")]
+            let installed = _reserved_fd.map(|fd| fd.install(&stream)).transpose()?;
+            #[cfg(target_os = "linux")]
+            let socket_fd = installed
+                .as_ref()
+                .map_or(socket_fd, |fd| fd.0.slot.as_raw_fd());
             let socket_inode = live_socket_inode(socket_fd)?;
             #[cfg(target_os = "linux")]
             let socket_cookie = linux_socket_option::<8>(socket_fd, libc::SO_COOKIE)
@@ -286,8 +496,8 @@ mod unix {
                 base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, marker,)
             );
             let (client, connection) = tokio_postgres::Config::new()
-                .user(&bundle.profile.database_identity)
-                .dbname(&bundle.profile.database)
+                .user(&parameters.identity)
+                .dbname(&parameters.database)
                 .application_name(&connection_marker)
                 .connect_raw(stream, NoTls)
                 .await
@@ -300,8 +510,8 @@ mod unix {
                 client,
                 task,
                 sample: SessionSample {
-                    bundle_digest: bundle.digest(),
-                    pool_generation: bundle.pool_generation,
+                    bundle_digest: parameters.digest.clone(),
+                    pool_generation: parameters.generation,
                     process_id: std::process::id(),
                     socket_fd,
                     socket_inode,
@@ -309,11 +519,13 @@ mod unix {
                     socket_cookie,
                     connector_uid,
                     connection_marker,
-                    database: bundle.profile.database.clone(),
-                    session_user: bundle.profile.database_identity.clone(),
+                    database: parameters.database.clone(),
+                    session_user: parameters.identity.clone(),
                     backend_pid: 0,
                     backend_started_at_micros: 0,
                 },
+                #[cfg(target_os = "linux")]
+                _reserved_fd: installed,
             };
             let messages = session
                 .client
@@ -329,10 +541,10 @@ mod unix {
                 return Err(BindingError::Invalid);
             };
             if columns.len() != 5
-                || row.try_get(0).ok().flatten() != Some(bundle.profile.database.as_str())
-                || [1, 2].into_iter().any(|i| {
-                    row.try_get(i).ok().flatten() != Some(bundle.profile.database_identity.as_str())
-                })
+                || row.try_get(0).ok().flatten() != Some(parameters.database.as_str())
+                || [1, 2]
+                    .into_iter()
+                    .any(|i| row.try_get(i).ok().flatten() != Some(parameters.identity.as_str()))
             {
                 return Err(BindingError::Invalid);
             }
@@ -376,10 +588,10 @@ mod unix {
     /// Cross-check a live checkout through a separately supplied recovery
     /// connection. PostgreSQL's SSL flag describes the backend's view. It
     /// supplies neither a connector-to-DB peer identity nor an IAM verdict.
-    pub async fn inspect_session_from_recovery(
+    pub async fn inspect_session_from_recovery<B>(
         recovery: &Client,
         expected_recovery_user: &str,
-        checkout: &PoolCheckout,
+        checkout: &PoolCheckout<B>,
         cancel: &CancellationToken,
     ) -> Result<ServerSessionSample, BindingError> {
         let sample = checkout.session.sample().ok_or(BindingError::Pending)?;
@@ -419,10 +631,149 @@ mod unix {
         })
     }
 
+    fn checkout_record<B>(
+        active: &mut ActivePool<B>,
+        generation: impl FnOnce(&B) -> u64,
+    ) -> Result<(OwnedMutexGuard<AppSession>, CheckoutRecord), BindingError> {
+        let session = active
+            .sessions
+            .iter()
+            .find_map(|session| {
+                let guard = Arc::clone(session).try_lock_owned().ok()?;
+                guard.sample()?;
+                (!guard.client().is_closed()).then_some(guard)
+            })
+            .ok_or(BindingError::Pending)?;
+        active.checkout_sequence = active
+            .checkout_sequence
+            .checked_add(1)
+            .ok_or(BindingError::Pending)?;
+        let record = CheckoutRecord {
+            generation: generation(&active.bundle),
+            sequence: active.checkout_sequence,
+            switched_at: active.switched_at,
+            checked_out_at: crate::domain::now(),
+            previous_generation: active.previous_generation,
+        };
+        Ok((session, record))
+    }
+
+    /// Local pool shares K11 session ownership and checkout accounting. Its
+    /// leases cannot call the GCE witness/cutover APIs by construction.
+    pub struct LocalSessionPool {
+        active: Arc<Mutex<ActivePool<LocalConnectionBundle>>>,
+    }
+    async fn open_local_sessions(
+        bundle: &LocalConnectionBundle,
+        directory: &Path,
+        capacity: usize,
+        cancel: &CancellationToken,
+    ) -> Result<PoolSessions, BindingError> {
+        if !(1..=16).contains(&capacity) {
+            return Err(BindingError::Invalid);
+        }
+        let parameters = SessionParameters {
+            digest: bundle.digest(),
+            generation: bundle.pool_generation,
+            database: bundle.database.clone(),
+            identity: bundle.identity.clone(),
+            socket_port: bundle.socket_port,
+        };
+        let mut sessions = vec![];
+        for _ in 0..capacity {
+            sessions.push(Arc::new(SessionLock::new(
+                AppSession::connect_parameters(&parameters, directory, None, cancel).await?,
+            )));
+        }
+        Ok(sessions)
+    }
+    impl LocalSessionPool {
+        pub async fn open(
+            bundle: LocalConnectionBundle,
+            directory: &Path,
+            capacity: usize,
+            cancel: &CancellationToken,
+        ) -> Result<Self, BindingError> {
+            let sessions = tokio::time::timeout(
+                Duration::from_secs(30),
+                open_local_sessions(&bundle, directory, capacity, cancel),
+            )
+            .await
+            .map_err(|_| BindingError::Pending)??;
+            if cancel.is_cancelled() {
+                return Err(BindingError::Pending);
+            }
+            Ok(Self {
+                active: Arc::new(Mutex::new(ActivePool {
+                    bundle,
+                    sessions,
+                    checkout_sequence: 0,
+                    switched_at: crate::domain::now(),
+                    previous_generation: None,
+                    connector_access: None,
+                })),
+            })
+        }
+        pub fn bundle(&self) -> Result<LocalConnectionBundle, BindingError> {
+            Ok(self
+                .active
+                .lock()
+                .map_err(|_| BindingError::Pending)?
+                .bundle
+                .clone())
+        }
+        pub fn checkout(&self) -> Result<PoolCheckout<LocalConnectionBundle>, BindingError> {
+            let mut active = self.active.lock().map_err(|_| BindingError::Pending)?;
+            let (session, record) = checkout_record(&mut active, |b| b.pool_generation)?;
+            Ok(PoolCheckout {
+                session,
+                record,
+                pool: Arc::downgrade(&self.active),
+            })
+        }
+        pub async fn switch(
+            &self,
+            expected_generation: u64,
+            bundle: LocalConnectionBundle,
+            directory: &Path,
+            cancel: &CancellationToken,
+        ) -> Result<(), BindingError> {
+            let capacity = {
+                let active = self.active.lock().map_err(|_| BindingError::Pending)?;
+                if active.bundle.pool_generation != expected_generation
+                    || bundle.pool_generation <= expected_generation
+                {
+                    return Err(BindingError::Pending);
+                }
+                let mut expected = active.bundle.clone();
+                expected.pool_generation = bundle.pool_generation;
+                if expected != bundle {
+                    return Err(BindingError::Invalid);
+                }
+                active.sessions.len()
+            };
+            let sessions = tokio::time::timeout(
+                Duration::from_secs(30),
+                open_local_sessions(&bundle, directory, capacity, cancel),
+            )
+            .await
+            .map_err(|_| BindingError::Pending)??;
+            let mut active = self.active.lock().map_err(|_| BindingError::Pending)?;
+            if cancel.is_cancelled() || active.bundle.pool_generation != expected_generation {
+                return Err(BindingError::Pending);
+            }
+            active.sessions = sessions;
+            active.bundle = bundle;
+            active.previous_generation = Some(expected_generation);
+            active.switched_at = crate::domain::now();
+            Ok(())
+        }
+    }
+
     type PoolSessions = Vec<Arc<SessionLock<AppSession>>>;
 
-    struct ActivePool {
-        bundle: ConnectionBundle,
+    struct ActivePool<B = ConnectionBundle> {
+        bundle: B,
         sessions: PoolSessions,
         checkout_sequence: u64,
         switched_at: u64,
@@ -446,13 +797,13 @@ mod unix {
         previous_generation: Option<u64>,
     }
 
-    pub struct PoolCheckout {
+    pub struct PoolCheckout<B = ConnectionBundle> {
         session: OwnedMutexGuard<AppSession>,
         record: CheckoutRecord,
-        pool: Weak<Mutex<ActivePool>>,
+        pool: Weak<Mutex<ActivePool<B>>>,
     }
 
-    impl PoolCheckout {
+    impl<B> PoolCheckout<B> {
         pub fn client(&self) -> &Client {
             self.session.client()
         }
@@ -461,12 +812,22 @@ mod unix {
             self.record.generation
         }
 
+        pub fn backend_ref(&self) -> Result<crate::core::local_recovery::BackendRef, BindingError> {
+            let s = self.session.sample().ok_or(BindingError::Pending)?;
+            Ok(crate::core::local_recovery::BackendRef {
+                pid: s.backend_pid,
+                started_at_micros: s.backend_started_at_micros,
+                marker: s.connection_marker.clone(),
+            })
+        }
         /// Diagnostic only. A caller must correlate this with independent
         /// observations before it can enter the policy evidence ledger.
         pub fn sample(&self) -> Option<impl Serialize + '_> {
             self.session.sample().map(|sample| (&self.record, sample))
         }
+    }
 
+    impl PoolCheckout {
         /// Build a request-bound candidate from a live checkout. The pinned
         /// process selector must still be corroborated by the root observer.
         pub fn cutover_candidate(
@@ -540,6 +901,98 @@ mod unix {
                     checked_out_at: self.record.checked_out_at,
                 },
             })
+        }
+
+        /// Run one selected application operation on the held checkout and sign
+        /// its bounded outcome. The registered application maps workload_digest
+        /// to its reviewed operation; business inputs/results never enter evidence.
+        #[cfg(target_os = "linux")]
+        pub async fn observe_c3_work(
+            &self,
+            plan: &crate::core::c3_work::WorkPlan,
+            slot_id: &str,
+            intent: &crate::core::runtime_cutover::RuntimeCutoverIntent,
+            signer: &crate::adapters::source::runtime_witness::RuntimeWitnessSigner,
+            cancel: &CancellationToken,
+            action: impl std::future::Future<Output = Result<(), BindingError>>,
+        ) -> Result<crate::adapters::source::runtime_witness::SignedStatement, BindingError>
+        {
+            use crate::core::c3_work::*;
+            if !plan.validate()
+                || plan.operation_id != intent.context().operation_id
+                || plan.change_hash != intent.context().change_hash
+                || plan.app_source != intent.context().address.source.source_id
+                || plan.target_native_id != intent.context().address.target.native_ref.native_id
+                || Some(&plan.target_generation)
+                    != intent
+                        .context()
+                        .address
+                        .target
+                        .native_ref
+                        .generation_fingerprint
+                        .as_ref()
+            {
+                return Err(BindingError::Invalid);
+            }
+            let slot = plan
+                .slots
+                .iter()
+                .find(|s| s.id == slot_id)
+                .ok_or(BindingError::Invalid)?;
+            let started_at = crate::domain::now();
+            if started_at < slot.not_before || started_at > slot.deadline {
+                return Err(BindingError::Pending);
+            }
+            let (candidate, _) = self.sign_pool_witness(intent, signer, cancel)?;
+            // One execution per declared slot in this registered process. A lost
+            // response or failed result cannot be replaced by retrying the work.
+            static ATTEMPTS: std::sync::OnceLock<Mutex<std::collections::BTreeSet<String>>> =
+                std::sync::OnceLock::new();
+            let key = format!("{}:{}", plan.digest(), slot.id);
+            {
+                let mut attempts = ATTEMPTS
+                    .get_or_init(|| Mutex::new(std::collections::BTreeSet::new()))
+                    .lock()
+                    .map_err(|_| BindingError::Pending)?;
+                if attempts.len() >= 1024 || !attempts.insert(key) {
+                    return Err(BindingError::Pending);
+                }
+            }
+
+            let remaining = slot.deadline.saturating_sub(started_at).saturating_add(1);
+            let outcome = tokio::select! {
+                _ = cancel.cancelled() => WorkOutcome::Cancelled,
+                result = tokio::time::timeout(Duration::from_secs(remaining), action) => match result {
+                    Ok(Ok(())) => WorkOutcome::Succeeded,
+                    Ok(Err(_)) => WorkOutcome::Failed,
+                    Err(_) => WorkOutcome::TimedOut,
+                },
+            };
+            let finished_at = crate::domain::now();
+            if self.cutover_candidate(intent)? != candidate {
+                return Err(BindingError::Pending);
+            }
+            let observation = WorkObservation {
+                plan_digest: plan.digest(),
+                candidate,
+                attempt: WorkAttempt {
+                    id: slot.id.clone(),
+                    started_at,
+                    finished_at,
+                    outcome,
+                },
+            };
+            signer
+                .sign_work(
+                    intent.context(),
+                    finished_at,
+                    intent.expires_at().min(
+                        finished_at
+                            .saturating_add(crate::core::evidence::DEFAULT_FRESHNESS_SECONDS),
+                    ),
+                    &observation,
+                )
+                .map_err(|_| BindingError::Pending)
         }
 
         /// Measure the live checkout owned by this pool and sign its statement.
@@ -730,17 +1183,23 @@ mod unix {
         directory: &Path,
         capacity: usize,
         connector_access: Option<UnixConnectorAccess>,
+        reserved_fd: Option<&Arc<ReservedConnectorFd>>,
         cancel: &CancellationToken,
     ) -> Result<PoolSessions, BindingError> {
-        if !(1..=16).contains(&capacity) {
+        if !(1..=16).contains(&capacity) || (reserved_fd.is_some() && capacity != 1) {
             return Err(BindingError::Invalid);
         }
         let work = async {
             let mut sessions = Vec::with_capacity(capacity);
             for _ in 0..capacity {
-                let session =
-                    AppSession::connect_with_access(bundle, directory, connector_access, cancel)
-                        .await?;
+                let session = AppSession::connect_with_access(
+                    bundle,
+                    directory,
+                    connector_access,
+                    reserved_fd,
+                    cancel,
+                )
+                .await?;
                 sessions.push(Arc::new(SessionLock::new(session)));
             }
             Ok(sessions)
@@ -779,7 +1238,7 @@ mod unix {
             cancel: &CancellationToken,
         ) -> Result<Self, BindingError> {
             let sessions =
-                open_pool(&bundle, directory, capacity, connector_access, cancel).await?;
+                open_pool(&bundle, directory, capacity, connector_access, None, cancel).await?;
             if cancel.is_cancelled() {
                 return Err(BindingError::Pending);
             }
@@ -804,6 +1263,37 @@ mod unix {
             directory: &Path,
             cancel: &CancellationToken,
         ) -> Result<(), BindingError> {
+            self.switch_selected(expected_generation, bundle, directory, None, cancel)
+                .await
+        }
+
+        #[cfg(target_os = "linux")]
+        pub(crate) async fn switch_with_reserved_connector_fd(
+            &self,
+            expected_generation: u64,
+            bundle: ConnectionBundle,
+            directory: &Path,
+            reserved_fd: &Arc<ReservedConnectorFd>,
+            cancel: &CancellationToken,
+        ) -> Result<(), BindingError> {
+            self.switch_selected(
+                expected_generation,
+                bundle,
+                directory,
+                Some(reserved_fd),
+                cancel,
+            )
+            .await
+        }
+
+        async fn switch_selected(
+            &self,
+            expected_generation: u64,
+            bundle: ConnectionBundle,
+            directory: &Path,
+            reserved_fd: Option<&Arc<ReservedConnectorFd>>,
+            cancel: &CancellationToken,
+        ) -> Result<(), BindingError> {
             let (capacity, connector_access) = {
                 let active = self.active.lock().map_err(|_| BindingError::Pending)?;
                 if active.bundle.pool_generation != expected_generation
@@ -818,8 +1308,18 @@ mod unix {
                 }
                 (active.sessions.len(), active.connector_access)
             };
-            let sessions =
-                open_pool(&bundle, directory, capacity, connector_access, cancel).await?;
+            if reserved_fd.is_some() && connector_access.is_none() {
+                return Err(BindingError::Invalid);
+            }
+            let sessions = open_pool(
+                &bundle,
+                directory,
+                capacity,
+                connector_access,
+                reserved_fd,
+                cancel,
+            )
+            .await?;
             let mut active = self.active.lock().map_err(|_| BindingError::Pending)?;
             if cancel.is_cancelled() || active.bundle.pool_generation != expected_generation {
                 return Err(BindingError::Pending);
@@ -835,31 +1335,32 @@ mod unix {
 
         pub fn checkout(&self) -> Result<PoolCheckout, BindingError> {
             let mut active = self.active.lock().map_err(|_| BindingError::Pending)?;
-            let session = active
-                .sessions
-                .iter()
-                .find_map(|session| {
-                    let guard = Arc::clone(session).try_lock_owned().ok()?;
-                    guard.sample()?;
-                    Some(guard)
-                })
-                .ok_or(BindingError::Pending)?;
-            active.checkout_sequence = active
-                .checkout_sequence
-                .checked_add(1)
-                .ok_or(BindingError::Pending)?;
+            let (session, record) = checkout_record(&mut active, |b| b.pool_generation)?;
             Ok(PoolCheckout {
                 session,
                 pool: Arc::downgrade(&self.active),
-                record: CheckoutRecord {
-                    generation: active.bundle.pool_generation,
-                    sequence: active.checkout_sequence,
-                    switched_at: active.switched_at,
-                    checked_out_at: crate::domain::now(),
-                    previous_generation: active.previous_generation,
-                },
+                record,
             })
         }
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    #[tokio::test]
+    async fn linux_reserved_connector_fd_keeps_identity_and_is_reusable() {
+        let reserved = Arc::new(ReservedConnectorFd::new().unwrap());
+        let fd = reserved.fd() as i32;
+        let placeholder_inode = live_socket_inode(fd).unwrap();
+        let (first, _) = UnixStream::pair().unwrap();
+        let (second, _) = UnixStream::pair().unwrap();
+        let first_lease = reserved.install(&first).unwrap();
+        assert_eq!(live_socket_inode(fd), live_socket_inode(first.as_raw_fd()));
+        assert!(reserved.install(&second).is_err());
+        drop(first_lease);
+        assert_eq!(live_socket_inode(fd), Ok(placeholder_inode));
+        let second_lease = reserved.install(&second).unwrap();
+        assert_eq!(live_socket_inode(fd), live_socket_inode(second.as_raw_fd()));
+        drop(second_lease);
+        assert_eq!(live_socket_inode(fd), Ok(placeholder_inode));
     }
 
     #[cfg(all(test, target_os = "linux"))]
@@ -882,6 +1383,9 @@ mod unix {
         assert!(valid_hash(&process.executable_digest));
     }
 }
+
+#[cfg(unix)]
+pub use unix::gcp_recovery;
 
 #[cfg(all(test, unix))]
 mod tests {
@@ -938,6 +1442,8 @@ mod tests {
             pool_pkcs8_base64: String,
             application: RuntimeProcessSelector,
             connector: RuntimeProcessSelector,
+            #[serde(default)]
+            work_plan: Option<crate::core::c3_work::WorkPlan>,
         }
 
         fn receive<T: serde::de::DeserializeOwned>(reader: &mut impl BufRead) -> T {
@@ -947,9 +1453,7 @@ mod tests {
                 "worker input closed"
             );
             // Avoid echoing a fixture that may carry the private signing key.
-            serde_json::from_str(&line)
-                .ok()
-                .expect("invalid worker input")
+            serde_json::from_str(&line).unwrap_or_else(|_| panic!("invalid worker input"))
         }
 
         fn emit(value: serde_json::Value) {
@@ -1015,8 +1519,7 @@ mod tests {
         let signer = RuntimeWitnessSigner::from_pkcs8(
             &STANDARD
                 .decode(sign.pool_pkcs8_base64)
-                .ok()
-                .expect("invalid fixture key"),
+                .unwrap_or_else(|_| panic!("invalid fixture key")),
             &sign.policy,
             RuntimeWitnessRole::Pool,
         )
@@ -1047,7 +1550,39 @@ mod tests {
             .sign_pool_witness(&intent, &signer, &cancel)
             .unwrap();
         assert_eq!(candidate.app.socket_fd, second_free_fd);
-        emit(serde_json::json!({ "candidate": candidate, "pool": statement }));
+        let mut work = vec![];
+        if let Some(plan) = &sign.work_plan {
+            for slot in &plan.slots {
+                let wait = slot.not_before.saturating_sub(crate::domain::now());
+                tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+                work.push(
+                    checkout
+                        .observe_c3_work(plan, &slot.id, &intent, &signer, &cancel, async {
+                            checkout
+                                .client()
+                                .simple_query(super::unix::SESSION_SQL)
+                                .await
+                                .map(|_| ())
+                                .map_err(|_| BindingError::Pending)
+                        })
+                        .await
+                        .unwrap(),
+                );
+                if work.len() == 1 {
+                    let duplicate = checkout
+                        .observe_c3_work(plan, &slot.id, &intent, &signer, &cancel, async {
+                            panic!("duplicate application work must not run");
+                        })
+                        .await;
+                    assert!(matches!(duplicate, Err(BindingError::Pending)));
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(
+                plan.finished_at.saturating_sub(crate::domain::now()),
+            ))
+            .await;
+        }
+        emit(serde_json::json!({ "candidate": candidate, "pool": statement, "work": work }));
 
         tokio::task::spawn_blocking(|| {
             let mut release = String::new();

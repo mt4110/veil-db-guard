@@ -355,6 +355,7 @@ fn registration_digest_binds_vm_generation_key_build_context_and_trust_epoch() {
             zone: "asia-northeast1-a".into(),
             instance_id: "9876543210".into(),
             created_at_unix: 100,
+            jwt_created_at_unix: None,
             service_account: "app@example-project.iam.gserviceaccount.com".into(),
             service_account_id: "123456789012345678901".into(),
         },

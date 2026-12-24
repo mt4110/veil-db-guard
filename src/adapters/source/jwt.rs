@@ -11,6 +11,27 @@ use std::{collections::BTreeMap, path::Path};
 use tokio_util::sync::CancellationToken;
 
 pub(super) const MAX_TOKEN_BYTES: usize = 16 * 1024;
+
+/// Fixed diagnostic labels only. Keep untrusted token content and claim
+/// values out of reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum IdentityVerificationFailure {
+    KeyFreshness,
+    TokenFormat,
+    Header,
+    SigningKey,
+    Signature,
+    Claims,
+    Issuer,
+    Audience,
+    ServiceAccount,
+    TokenTime,
+    VmIdentity,
+    VmCreationTime,
+    VmClaimLimits,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Header {
@@ -110,81 +131,146 @@ impl GoogleSigningKeys {
             fetched_at: now,
         })
     }
-    pub(super) fn verify(
+    pub(super) fn verify_traced(
         &self,
         token: &str,
         issued: &IssuedObservation,
         now: u64,
+        mut failure: impl FnMut(IdentityVerificationFailure),
     ) -> Result<VmTokenFacts, SourceError> {
-        if now < self.fetched_at || now - self.fetched_at > 300 || token.len() > MAX_TOKEN_BYTES {
-            return Err(SourceError::IdentityUnverified);
-        }
-        let parts: Vec<_> = token.split('.').collect();
-        if parts.len() != 3 || parts.iter().any(|p| p.is_empty()) {
-            return Err(SourceError::IdentityUnverified);
-        }
-        let header: Header = serde_json::from_slice(
-            &URL_SAFE_NO_PAD
-                .decode(parts[0])
-                .map_err(|_| SourceError::IdentityUnverified)?,
-        )
-        .map_err(|_| SourceError::IdentityUnverified)?;
-        if header.alg != "RS256" || header.typ.as_deref().is_some_and(|s| s != "JWT") {
-            return Err(SourceError::IdentityUnverified);
-        }
-        let (n, e) = self
-            .keys
-            .get(&header.kid)
-            .ok_or(SourceError::IdentityUnverified)?;
-        let signature = URL_SAFE_NO_PAD
-            .decode(parts[2])
-            .map_err(|_| SourceError::IdentityUnverified)?;
-        ring::signature::RsaPublicKeyComponents { n, e }
-            .verify(
-                &ring::signature::RSA_PKCS1_2048_8192_SHA256,
-                format!("{}.{}", parts[0], parts[1]).as_bytes(),
-                &signature,
-            )
-            .map_err(|_| SourceError::IdentityUnverified)?;
-        let claims: Claims = serde_json::from_slice(
-            &URL_SAFE_NO_PAD
-                .decode(parts[1])
-                .map_err(|_| SourceError::IdentityUnverified)?,
-        )
-        .map_err(|_| SourceError::IdentityUnverified)?;
         let expected = &issued
             .snapshot
             .gce()
             .ok_or(SourceError::Unsupported)?
             .native_identity;
-        let vm = &claims.google.compute_engine;
-        if claims.iss != "https://accounts.google.com"
-            || claims.aud != audience(issued)?
-            || claims.sub != expected.service_account_id
-            || claims.azp != expected.service_account_id
-            || claims.email != expected.service_account
-            || !claims.email_verified
-            || claims.exp <= now
-            || claims.iat > now.saturating_add(5)
-            || claims.iat.saturating_add(5) < issued.request.issued_at
-            || claims.exp <= claims.iat
-            || claims.exp - claims.iat > 3600
-            || vm.project_id != expected.project_id
-            || vm.project_number.to_string() != expected.project_number
-            || vm.zone != expected.zone
-            || vm.instance_id != expected.instance_id
-            || vm.instance_creation_timestamp != expected.created_at_unix
-            || vm.instance_name.len() > 128
-            || vm.license_id.len() > 32
+        let (claims, signing_key_id) = self.verify_identity(
+            token,
+            expected,
+            &audience(issued)?,
+            issued.request.issued_at,
+            now,
+            &mut failure,
+        )?;
+        if claims.google.compute_engine.instance_creation_timestamp
+            != expected
+                .jwt_created_at_unix
+                .unwrap_or(expected.created_at_unix)
         {
+            failure(IdentityVerificationFailure::VmCreationTime);
             return Err(SourceError::IdentityUnverified);
         }
         Ok(VmTokenFacts {
             identity: expected.clone(),
             issued_at: claims.iat,
             expires_at: claims.exp,
-            signing_key_id: header.kid,
+            signing_key_id,
         })
+    }
+
+    #[cfg(unix)]
+    pub(super) fn verify_enrollment(
+        &self,
+        token: &str,
+        expected: &GceVmIdentity,
+        audience: &str,
+        requested_at: u64,
+        now: u64,
+    ) -> Result<u64, SourceError> {
+        let (claims, _) =
+            self.verify_identity(token, expected, audience, requested_at, now, |_| {})?;
+        let created_at = claims.google.compute_engine.instance_creation_timestamp;
+        if created_at == 0 || created_at > claims.iat {
+            return Err(SourceError::IdentityUnverified);
+        }
+        Ok(created_at)
+    }
+
+    fn verify_identity(
+        &self,
+        token: &str,
+        expected: &GceVmIdentity,
+        audience: &str,
+        requested_at: u64,
+        now: u64,
+        mut failure: impl FnMut(IdentityVerificationFailure),
+    ) -> Result<(Claims, String), SourceError> {
+        use IdentityVerificationFailure as Check;
+        let mut reject = |check| {
+            failure(check);
+            SourceError::IdentityUnverified
+        };
+        if now < self.fetched_at || now - self.fetched_at > 300 {
+            return Err(reject(Check::KeyFreshness));
+        }
+        if token.len() > MAX_TOKEN_BYTES {
+            return Err(reject(Check::TokenFormat));
+        }
+        let parts: Vec<_> = token.split('.').collect();
+        if parts.len() != 3 || parts.iter().any(|p| p.is_empty()) {
+            return Err(reject(Check::TokenFormat));
+        }
+        let header: Header = serde_json::from_slice(
+            &URL_SAFE_NO_PAD
+                .decode(parts[0])
+                .map_err(|_| reject(Check::Header))?,
+        )
+        .map_err(|_| reject(Check::Header))?;
+        if header.alg != "RS256" || header.typ.as_deref().is_some_and(|s| s != "JWT") {
+            return Err(reject(Check::Header));
+        }
+        let (n, e) = self
+            .keys
+            .get(&header.kid)
+            .ok_or_else(|| reject(Check::SigningKey))?;
+        let signature = URL_SAFE_NO_PAD
+            .decode(parts[2])
+            .map_err(|_| reject(Check::Signature))?;
+        ring::signature::RsaPublicKeyComponents { n, e }
+            .verify(
+                &ring::signature::RSA_PKCS1_2048_8192_SHA256,
+                format!("{}.{}", parts[0], parts[1]).as_bytes(),
+                &signature,
+            )
+            .map_err(|_| reject(Check::Signature))?;
+        let claims: Claims = serde_json::from_slice(
+            &URL_SAFE_NO_PAD
+                .decode(parts[1])
+                .map_err(|_| reject(Check::Claims))?,
+        )
+        .map_err(|_| reject(Check::Claims))?;
+        let vm = &claims.google.compute_engine;
+        if claims.iss != "https://accounts.google.com" {
+            return Err(reject(Check::Issuer));
+        }
+        if claims.aud != audience {
+            return Err(reject(Check::Audience));
+        }
+        if claims.sub != expected.service_account_id
+            || claims.azp != expected.service_account_id
+            || claims.email != expected.service_account
+            || !claims.email_verified
+        {
+            return Err(reject(Check::ServiceAccount));
+        }
+        if claims.exp <= now
+            || claims.iat > now.saturating_add(5)
+            || claims.iat.saturating_add(5) < requested_at
+            || claims.exp <= claims.iat
+            || claims.exp - claims.iat > 3600
+        {
+            return Err(reject(Check::TokenTime));
+        }
+        if vm.project_id != expected.project_id
+            || vm.project_number.to_string() != expected.project_number
+            || vm.zone != expected.zone
+            || vm.instance_id != expected.instance_id
+        {
+            return Err(reject(Check::VmIdentity));
+        }
+        if vm.instance_name.len() > 128 || vm.license_id.len() > 32 {
+            return Err(reject(Check::VmClaimLimits));
+        }
+        Ok((claims, header.kid))
     }
 }
 pub(super) fn audience(i: &IssuedObservation) -> Result<String, SourceError> {
@@ -298,24 +384,138 @@ mod tests {
         let (i, _) = super::super::testsupport::fixture();
         let (keys, token) = test_identity(&i, |_| {});
         assert_eq!(
-            keys.verify(&token, &i, 116).unwrap().identity,
+            keys.verify_traced(&token, &i, 116, |_| unreachable!())
+                .unwrap()
+                .identity,
             i.snapshot.gce().unwrap().native_identity
         );
         let mut next = i.clone();
         next.request.nonce = "d".repeat(64);
-        assert!(matches!(
-            keys.verify(&token, &next, 116),
-            Err(SourceError::IdentityUnverified)
-        ));
-        assert!(matches!(
-            keys.verify(&token, &i, 401),
-            Err(SourceError::IdentityUnverified)
-        ));
+        assert_rejected(
+            &keys,
+            &token,
+            &next,
+            116,
+            IdentityVerificationFailure::Audience,
+        );
+        assert_rejected(
+            &keys,
+            &token,
+            &i,
+            401,
+            IdentityVerificationFailure::KeyFreshness,
+        );
     }
+
+    #[test]
+    fn runtime_uses_the_exact_enrolled_timestamp_and_preserves_the_legacy_check() {
+        let (mut issued, _) = super::super::testsupport::fixture();
+        let legacy = issued.snapshot.gce().unwrap().clone();
+        let legacy_bytes = serde_json::to_vec(&legacy).unwrap();
+        let legacy_digest = legacy.revision_digest().unwrap();
+        assert!(!String::from_utf8_lossy(&legacy_bytes).contains("jwt_created_at_unix"));
+        let decoded: crate::core::source::SourceRegistrationSnapshot =
+            serde_json::from_slice(&legacy_bytes).unwrap();
+        assert_eq!(decoded.revision_digest().unwrap(), legacy_digest);
+
+        let legacy_time = legacy.native_identity.created_at_unix;
+        let attested_time = legacy_time + 1;
+        let (keys, attested_token) = test_identity(&issued, |claims| {
+            claims["google"]["compute_engine"]["instance_creation_timestamp"] =
+                serde_json::json!(attested_time);
+        });
+        let (_, legacy_token) = test_identity(&issued, |_| {});
+        assert!(
+            keys.verify_traced(&legacy_token, &issued, 116, |_| unreachable!())
+                .is_ok()
+        );
+        assert_rejected(
+            &keys,
+            &attested_token,
+            &issued,
+            116,
+            IdentityVerificationFailure::VmCreationTime,
+        );
+
+        let enrolled = issued.snapshot.gce_mut().unwrap();
+        enrolled.native_identity.jwt_created_at_unix = Some(attested_time);
+        assert_ne!(enrolled.revision_digest().unwrap(), legacy_digest);
+        assert_eq!(enrolled.native_identity.created_at_unix, legacy_time);
+        assert!(
+            keys.verify_traced(&attested_token, &issued, 116, |_| unreachable!())
+                .is_ok()
+        );
+        assert_rejected(
+            &keys,
+            &legacy_token,
+            &issued,
+            116,
+            IdentityVerificationFailure::VmCreationTime,
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn enrollment_reads_only_the_creation_time_signed_for_the_exact_vm_and_challenge() {
+        let (issued, _) = super::super::testsupport::fixture();
+        let expected = &issued.snapshot.gce().unwrap().native_identity;
+        let challenge = "urn:veil-db-guard:source-enrollment:v1:fixture-only";
+        let attested_time = expected.created_at_unix + 17;
+        let (keys, token) = test_identity(&issued, |claims| {
+            claims["aud"] = serde_json::json!(challenge);
+            claims["google"]["compute_engine"]["instance_creation_timestamp"] =
+                serde_json::json!(attested_time);
+        });
+        assert_eq!(
+            keys.verify_enrollment(&token, expected, challenge, 109, 116),
+            Ok(attested_time)
+        );
+        let mut wrong = expected.clone();
+        wrong.instance_id.push('1');
+        for (identity, audience, started_at) in [
+            (expected, "wrong-challenge", 109),
+            (&wrong, challenge, 109),
+            (expected, challenge, 116),
+        ] {
+            assert_eq!(
+                keys.verify_enrollment(&token, identity, audience, started_at, 116),
+                Err(SourceError::IdentityUnverified)
+            );
+        }
+        for invalid_time in [0, 111] {
+            let (_, token) = test_identity(&issued, |claims| {
+                claims["aud"] = serde_json::json!(challenge);
+                claims["google"]["compute_engine"]["instance_creation_timestamp"] =
+                    serde_json::json!(invalid_time);
+            });
+            assert_eq!(
+                keys.verify_enrollment(&token, expected, challenge, 109, 116),
+                Err(SourceError::IdentityUnverified)
+            );
+        }
+    }
+
     #[test]
     fn signed_wrong_issuer_subject_audience_generation_and_time_are_rejected() {
         let (i, _) = super::super::testsupport::fixture();
-        for case in 0..14 {
+        use IdentityVerificationFailure as Check;
+        let expected = [
+            Check::Issuer,
+            Check::Audience,
+            Check::ServiceAccount,
+            Check::ServiceAccount,
+            Check::ServiceAccount,
+            Check::TokenTime,
+            Check::TokenTime,
+            Check::VmIdentity,
+            Check::VmIdentity,
+            Check::VmIdentity,
+            Check::VmCreationTime,
+            Check::VmIdentity,
+            Check::ServiceAccount,
+            Check::Claims,
+        ];
+        for (case, check) in expected.into_iter().enumerate() {
             let (keys, token) = test_identity(&i, |c| match case {
                 0 => c["iss"] = serde_json::json!("https://attacker.invalid"),
                 1 => c["aud"] = serde_json::json!("other-audience"),
@@ -342,24 +542,31 @@ mod tests {
                     c.as_object_mut().unwrap().remove("google");
                 }
             });
-            assert!(
-                matches!(
-                    keys.verify(&token, &i, 116),
-                    Err(SourceError::IdentityUnverified)
-                ),
-                "case {case}"
-            );
+            assert_rejected(&keys, &token, &i, 116, check);
         }
     }
     #[test]
     fn tampering_alg_confusion_remote_key_headers_and_unbounded_tokens_are_rejected_without_echo() {
         let (i, _) = super::super::testsupport::fixture();
         let (keys, token) = test_identity(&i, |_| {});
-        for header in [
-            serde_json::json!({"alg":"none","kid":"unit-test-only"}),
-            serde_json::json!({"alg":"HS256","kid":"unit-test-only"}),
-            serde_json::json!({"alg":"RS256","kid":"unit-test-only","jku":"https://attacker.invalid"}),
-            serde_json::json!({"alg":"RS256","kid":"unknown"}),
+        use IdentityVerificationFailure as Check;
+        for (header, check) in [
+            (
+                serde_json::json!({"alg":"none","kid":"unit-test-only"}),
+                Check::Header,
+            ),
+            (
+                serde_json::json!({"alg":"HS256","kid":"unit-test-only"}),
+                Check::Header,
+            ),
+            (
+                serde_json::json!({"alg":"RS256","kid":"unit-test-only","jku":"https://attacker.invalid"}),
+                Check::Header,
+            ),
+            (
+                serde_json::json!({"alg":"RS256","kid":"unknown"}),
+                Check::SigningKey,
+            ),
         ] {
             let rest = token.split_once('.').unwrap().1;
             let forged = format!(
@@ -367,12 +574,36 @@ mod tests {
                 URL_SAFE_NO_PAD.encode(serde_json::to_vec(&header).unwrap()),
                 rest
             );
-            assert!(keys.verify(&forged, &i, 116).is_err());
+            assert_rejected(&keys, &forged, &i, 116, check);
         }
-        let error = keys
-            .verify(&"SENSITIVE".repeat(MAX_TOKEN_BYTES), &i, 116)
-            .unwrap_err();
-        assert!(!format!("{error:?}").contains("SENSITIVE"));
+        let (message, signature) = token.rsplit_once('.').unwrap();
+        let mut signature = URL_SAFE_NO_PAD.decode(signature).unwrap();
+        signature[0] ^= 1;
+        let forged = format!("{message}.{}", URL_SAFE_NO_PAD.encode(signature));
+        assert_rejected(&keys, &forged, &i, 116, Check::Signature);
+        assert_rejected(
+            &keys,
+            &"SENSITIVE".repeat(MAX_TOKEN_BYTES),
+            &i,
+            116,
+            Check::TokenFormat,
+        );
+    }
+
+    fn assert_rejected(
+        keys: &GoogleSigningKeys,
+        token: &str,
+        issued: &IssuedObservation,
+        now: u64,
+        expected: IdentityVerificationFailure,
+    ) {
+        let mut failures = Vec::new();
+        assert_eq!(
+            keys.verify_traced(token, issued, now, |failure| failures.push(failure))
+                .unwrap_err(),
+            SourceError::IdentityUnverified
+        );
+        assert_eq!(failures, vec![expected]);
     }
     #[test]
     fn key_sets_reject_duplicate_kids_and_non_rsa_key_material() {

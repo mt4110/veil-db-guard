@@ -1,16 +1,8 @@
 # 基幹実装のローカル利用
 
-K10更新: [source取得と新実行契約の対応範囲](k10-native-source-execution.md)を追加しました。GCP PG16.15/東京/GCE root host、AWS PG16.15・MySQL8.0.43/東京/EC2 root hostの初期接続を実装・ローカル検証します。native拒否・TLS区間・inventory・runtimeの不足はUnknownを維持します。以下の旧単位の手順・結果は履歴として保持します。
+既存DBを守るためのポリシーを入力し、変更計画を作ってSQLiteの台帳へ登録する手順です。サンプルではクラウド資格情報は不要です。
 
-K09更新: 要求別の事前判定と、操作完了・保護未評価の区別を実装・ローカル検証しました。[現在の判定・CLI・残るK10の境界](k09-qualification.md)を参照します。追加フィジビリティ・実クラウド操作は行っていません。
-
-K08更新: PostgreSQLのGCP/AWS対応を維持し、既存AWS RDS MySQL 8.0.43／専用Proxyのアダプターを追加しました。[現在の組合せ・CLI・部分失敗と未確認の境界](k08-mysql.md)を参照します。実クラウド・実DBへの操作は行っていません。
-
-K07更新: 既存RDS PostgreSQL／専用RDS Proxy向けのコードとローカル検証を追加しました。[現在の対応・操作・効果待ちの境界](k07-aws.md)を参照します。実AWS操作やworkload sourceに束縛した直通拒否の確認は行っていません。
-
-K06更新: 状態評価、限定reconcile/recover、Deny更新、所有IAM/SQL差分の回収、DB login停止を実装・ローカル検証しました。[使い方・完了範囲・残る制限](k06-lifecycle.md)を参照します。cloud/実DBの操作は行っていません。
-
-2026-11-02。K01/K02に続き、K03の差分・限定承認・復旧計画と、K04のSQLite操作台帳・中断再開kernelを実装しました。[操作台帳の利用と実装境界](operation-ledger.md)を参照します。続いて依存整理とK05のGCP/PG native executorを実装しました。[K05の利用・制限](k05-native.md)を参照します。K06のrecoverは現在desiredの限定修復で、旧状態への自動補償は未実装です。
+実環境での接続観測とクラウド変更には別の手順が必要です。[観測元の登録と証拠の取得](k10-native-source-execution.md)、[承認と中断再開](operation-ledger.md)、[GCPの限定補償](k12-owned-compensation.md)を参照してください。
 
 ## ポリシーから導入計画を作る
 

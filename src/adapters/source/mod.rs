@@ -7,6 +7,8 @@ pub mod aws_mysql;
 pub(crate) mod aws_native;
 pub mod aws_postgres;
 pub mod aws_runtime_cutover;
+#[cfg(unix)]
+pub(crate) mod cloud_sql_tls;
 mod collector;
 pub mod execution;
 pub mod gce_host;
@@ -16,7 +18,7 @@ pub mod postgres;
 mod postgres_login;
 mod postgres_native;
 pub(crate) use postgres_native::{bootstrap_runtime_connector, recheck_runtime_connector};
-mod process;
+pub(crate) mod process;
 pub mod requests;
 pub mod state;
 pub mod support;
@@ -25,7 +27,7 @@ pub use collector::{read_local_context, run_collector_stdio};
 mod testsupport;
 
 pub mod deferred_route;
-mod denial;
+pub(crate) mod denial;
 pub(crate) mod iam_inventory;
 
 mod backend_tls;
@@ -41,3 +43,7 @@ mod aws_iam_inventory;
 
 #[cfg(all(test, target_os = "linux"))]
 mod runtime_checkout_test;
+
+pub mod c3_direct;
+pub mod c3_work;
+pub(crate) mod local_hba;

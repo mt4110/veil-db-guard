@@ -159,6 +159,38 @@ fn maintenance(
 }
 #[derive(Debug, Subcommand)]
 pub enum GuardCommand {
+    /// Control only a dedicated network-none local PostgreSQL lab.
+    LocalPostgres(crate::local_postgres_cli::LocalPostgresArgs),
+    /// Bind an existing approval to one local C3-B connector change.
+    ApproveConnectorChange {
+        #[arg(long)]
+        ledger: PathBuf,
+        #[arg(long)]
+        operation: String,
+        #[arg(long)]
+        execution_identity: String,
+        #[arg(long)]
+        change: PathBuf,
+        #[arg(long, default_value_t = 120)]
+        valid_for: u64,
+    },
+    /// Approve one recovery from a pinned current snapshot; local ledger only.
+    ApproveObservedConnectorRecovery {
+        #[arg(long)]
+        ledger: PathBuf,
+        #[arg(long)]
+        operation: String,
+        #[arg(long)]
+        execution_identity: String,
+        #[arg(long)]
+        plan: PathBuf,
+        #[arg(long, default_value_t = 120)]
+        valid_for: u64,
+    },
+    /// Evaluate bounded work and new connections from registered admissions, offline.
+    C3WorkReport(crate::c3_cli::C3WorkArgs),
+    /// Verify a fresh seed marker and direct TCP rejection on a local PostgreSQL lab.
+    VerifyMigration(crate::migration_cli::VerifyMigrationArgs),
     /// Prepare a K11 implementation handoff offline; never authorizes native changes.
     K11Readiness(crate::k11_cli::K11ReadinessArgs),
     /// Register a pinned local source snapshot; no installation or native read.
@@ -418,6 +450,58 @@ pub fn execute_with_cancel(
     cancel: CancellationToken,
 ) -> Result<i32, GuardError> {
     match command {
+        GuardCommand::LocalPostgres(args) => crate::local_postgres_cli::execute(args),
+        GuardCommand::ApproveConnectorChange {
+            ledger,
+            operation,
+            execution_identity,
+            change,
+            valid_for,
+        } => {
+            let change = crate::config::read_json(&change, 16 * 1024)?;
+            let mut store = OperationStore::open_existing(&ledger)?;
+            let approval = store.issue_connector_approval(
+                &change,
+                &operation,
+                &execution_identity,
+                now(),
+                valid_for,
+            )?;
+            println!(
+                "{}",
+                serde_json::json!({
+                    "operation": operation, "connector_approval": approval, "native_dispatch_available": false
+                })
+            );
+            Ok(0)
+        }
+        GuardCommand::ApproveObservedConnectorRecovery {
+            ledger,
+            operation,
+            execution_identity,
+            plan,
+            valid_for,
+        } => {
+            let plan = crate::config::read_json(&plan, 32 * 1024)?;
+            let mut store = OperationStore::open_existing(&ledger)?;
+            let approval = store.issue_observed_recovery_approval(
+                &plan,
+                &operation,
+                &execution_identity,
+                now(),
+                valid_for,
+            )?;
+            println!(
+                "{}",
+                serde_json::json!({
+                    "operation":operation, "recovery_approval":approval,
+                    "original_ownership":"unknown", "native_dispatch_available":false
+                })
+            );
+            Ok(0)
+        }
+        GuardCommand::C3WorkReport(args) => crate::c3_cli::execute(args),
+        GuardCommand::VerifyMigration(args) => crate::migration_cli::execute(args, cancel),
         GuardCommand::K11Readiness(args) => crate::k11_cli::execute(args),
         GuardCommand::SourceRegister(args) => crate::observation_cli::register(args),
         GuardCommand::ObservationStart(args) => crate::observation_cli::start(args),

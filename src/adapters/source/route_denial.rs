@@ -523,7 +523,7 @@ pub(super) async fn observe(
         )
         .await?;
         let target_before = super::postgres_native::instance(c, &t, cancel).await?;
-        if !target_before.matches(c) || target_before.private_ip != endpoint.ip {
+        if !target_before.matches(c) || target_before.private_ip != Some(endpoint.ip) {
             return Err(SourceError::Invalid);
         }
         let (source_before, clock_before) = source(i, config, &t.access_token, cancel).await?;
@@ -642,7 +642,7 @@ pub(super) fn validate_observations(
             || d.connection.as_ref().is_none_or(|t| {
                 t.local_ip != o.config.source_ip
                     || t.local_port == 0
-                    || t.peer_ip != o.target_before.private_ip
+                    || Some(t.peer_ip) != o.target_before.private_ip
                     || t.peer_port != c.port
                     || t.endpoint != c.endpoint
             })
@@ -745,7 +745,8 @@ pub(super) mod tests {
             connection_name: format!("{}:asia-northeast1:billing-postgres", n.project_id),
             create_time: "1970-01-01T00:00:01Z".into(),
             database_version: "POSTGRES_16".into(),
-            private_ip: "10.0.0.1".parse().unwrap(),
+            private_ip: Some("10.0.0.1".parse().unwrap()),
+            primary_ip: None,
         };
         let generation = crate::adapters::deployment::gcp::generation_fingerprint(
             &target.project,
@@ -758,7 +759,7 @@ pub(super) mod tests {
             .native_ref
             .generation_fingerprint = Some(generation.clone());
         collector.endpoints[0].generation_digest = generation;
-        collector.endpoints[0].ip = target.private_ip;
+        collector.endpoints[0].ip = target.private_ip.unwrap();
         collector.route_denial = Some(config.clone());
         i.snapshot.gce_mut().unwrap().collector_config_digest =
             crate::config::hash_bytes(&serde_json::to_vec(&collector).unwrap());
@@ -768,7 +769,7 @@ pub(super) mod tests {
             endpoint: i.request.cases[0].endpoint.clone(),
             local_ip: config.source_ip,
             local_port: 40001,
-            peer_ip: target.private_ip,
+            peer_ip: target.private_ip.unwrap(),
             peer_port: 5432,
         };
         let d = CaseDiagnostic {

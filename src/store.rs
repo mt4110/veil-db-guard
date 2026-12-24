@@ -139,6 +139,13 @@ fn replace_manifest_at(directory: &File, temp: &str) -> Result<(), GuardError> {
 fn replace_manifest_at(_: &File, _: &str) -> Result<(), GuardError> {
     Err(GuardError::UnsupportedTarget)
 }
+fn output_parent_error(error: std::io::Error) -> GuardError {
+    match error.kind() {
+        std::io::ErrorKind::NotFound => GuardError::OutputParentMissing,
+        _ => GuardError::StorageFailed,
+    }
+}
+
 impl RunWriter {
     pub fn create(
         path: &Path,
@@ -182,15 +189,13 @@ impl RunWriter {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
         if std::fs::symlink_metadata(parent)
-            .map_err(|_| GuardError::StorageFailed)?
+            .map_err(output_parent_error)?
             .file_type()
             .is_symlink()
         {
             return Err(GuardError::StorageFailed);
         }
-        let parent = parent
-            .canonicalize()
-            .map_err(|_| GuardError::StorageFailed)?;
+        let parent = parent.canonicalize().map_err(output_parent_error)?;
         let name = path.file_name().ok_or(GuardError::StorageFailed)?;
         let dir = parent.join(name);
         let mut builder = std::fs::DirBuilder::new();
@@ -199,9 +204,10 @@ impl RunWriter {
             use std::os::unix::fs::DirBuilderExt;
             builder.mode(0o700);
         }
-        builder
-            .create(&dir)
-            .map_err(|_| GuardError::StorageFailed)?;
+        builder.create(&dir).map_err(|error| match error.kind() {
+            std::io::ErrorKind::AlreadyExists => GuardError::OutputAlreadyExists,
+            _ => output_parent_error(error),
+        })?;
         let mut open = OpenOptions::new();
         open.read(true);
         #[cfg(unix)]

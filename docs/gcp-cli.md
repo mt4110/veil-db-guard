@@ -1,14 +1,10 @@
 # GCP接続状態の確認CLI
 
-状態: **CLI実装・ローカル検証・CLI経由の実機確認と専用環境の撤収を完了**。`gcp check` / `gcp report`を製品CLIへ組み込みました。対象はCloud SQL PostgreSQL 16.15/東京、同一projectのkeyless SA、CLIを実行した環境からのIPv4接続です。
+Cloud SQL PostgreSQLに接続できる主体と拒否される主体を、指定した経路ごとに確認する手順です。`gcp check` で接続を試して証拠を保存し、`gcp report` で結果を読み直します。どちらもクラウドの設定やDBのデータを変更しません。
 
-## 製品の目的と今回の範囲
+対象は東京リージョンのCloud SQL PostgreSQL 16.15、同一プロジェクトのサービスアカウント、CLIを実行した環境からのIPv4接続です。専用環境でCLI経由の実機試験を実施しました。確認できるのは指定した送信元と経路です。[実行例](#実行例)と[直通制限・IAM拒否の試験記録](gcp-rejection-validation.md)を参照してください。
 
-製品の目的は、既存の主要DBを大きく作り替えず、正規アプリの接続を通し、不正な接続や許可していない迂回経路を防ぐ導入・運用を支援することです。接続確認CLIは、そのために現在の構成と実際の接続状態を結び付け、運用者が不足と次の対応を判断できるようにする一段です。
-
-今回の範囲はCloud SQL for PostgreSQLの構成読取、明示した接続元・主体からの接続確認、証拠保存とローカル評価です。構成を自動適用する機能、既存アプリへの導入完了、全接続元に迂回経路が存在しないことの証明、継続監視の完成は含みません。以前の[実機追試](gcp-rejection-validation.md)は設計の根拠として参照し、今回のCLIで取得した証拠とは分けます。
-
-AWS向けの既存コマンドと設定を維持し、GCPには別の厳密な設定型`GcpConfig`を使います。未知のキー・重複・別projectのSA・未対応版・不正な上限を拒否します。例は[examples/gcp.yaml](../examples/gcp.yaml)、正本は[src/gcp/model.rs](../src/gcp/model.rs)と[config.rs](../src/gcp/config.rs)です。公開例の架空projectは、live CLIで認証前に拒否します。
+設定は [サンプル](../examples/gcp.yaml) を参照してください。サンプルの架空プロジェクトは実環境向けの実行では拒否されます。設定形式は [GcpConfig](../src/gcp/model.rs) で定義しています。
 
 ## 操作と結果
 

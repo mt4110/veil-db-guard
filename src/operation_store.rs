@@ -16,6 +16,8 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, pa
 use serde::{Serialize, de::DeserializeOwned};
 use std::{collections::BTreeSet, fs::OpenOptions, path::Path, time::Duration};
 
+pub mod connector_change;
+
 const MAX_RECORD_BYTES: usize = 8 * 1024 * 1024;
 const MAX_LEASE_SECONDS: u64 = 3600;
 pub const MAX_LEDGER_BYTES: u64 = 256 * 1024 * 1024;
@@ -1682,11 +1684,20 @@ fn check_other_unresolved(
     op: &Operation,
     change: &PreparedChange,
 ) -> Result<(), StoreError> {
+    connector_change::check_unresolved(connection, change)?;
+    connector_change::observed_recovery::check_unresolved(connection, change)?;
+    check_unresolved_steps(connection, Some(&op.id), change)
+}
+fn check_unresolved_steps(
+    connection: &Connection,
+    excluded_operation: Option<&str>,
+    change: &PreparedChange,
+) -> Result<(), StoreError> {
     let own = conflict_keys(change);
-    let mut stmt=db(connection.prepare("SELECT DISTINCT operations.change_hash FROM operations JOIN steps ON operations.id=steps.operation_id WHERE operations.id<>?1 AND steps.state IN (?2,?3,?4,?5,?6)"))?;
+    let mut stmt=db(connection.prepare("SELECT DISTINCT operations.change_hash FROM operations JOIN steps ON operations.id=steps.operation_id WHERE (?1 IS NULL OR operations.id<>?1) AND steps.state IN (?2,?3,?4,?5,?6)"))?;
     let hashes = db(stmt.query_map(
         params![
-            op.id,
+            excluded_operation,
             encoded(&StepState::Dispatching)?,
             encoded(&StepState::Submitted)?,
             encoded(&StepState::ConfigApplied)?,

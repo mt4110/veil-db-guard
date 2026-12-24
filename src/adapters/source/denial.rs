@@ -108,7 +108,7 @@ struct Metadata {
 /// Parse canonical UTC provider timestamps, including fractional seconds,
 /// with calendar validation. All comparison is at the existing capture's
 /// second precision; no freshness is created from receiveTimestamp.
-pub(super) fn timestamp(s: &str) -> Result<u64, SourceError> {
+pub(crate) fn timestamp(s: &str) -> Result<u64, SourceError> {
     let canonical = if s.len() == 20 {
         s.to_owned()
     } else {

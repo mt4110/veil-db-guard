@@ -101,6 +101,7 @@ impl Lab {
             route_denial: None,
             runtime: None,
             runtime_unix: vec![],
+            c3_direct: None,
             kernel_origin: None,
             schema_version: 2,
             registration_id: "billing-source-registration".into(),
@@ -110,6 +111,7 @@ impl Lab {
                     proxy_sha256: "f".repeat(64),
                     collect_connect_denial_audit: false,
                     collect_iam_inventory: false,
+                    c3_public_connector: None,
                 },
             ),
             endpoints: vec![CollectorEndpoint {
@@ -136,6 +138,7 @@ impl Lab {
                 zone: "asia-northeast1-a".into(),
                 instance_id: "9876543210".into(),
                 created_at_unix: 1,
+                jwt_created_at_unix: None,
                 service_account: "billing-app@vdg-example-000000.iam.gserviceaccount.com".into(),
                 service_account_id: "123456789012345678901".into(),
             },
