@@ -31,6 +31,7 @@ mod migration_cli;
 
 mod c3_cli;
 
+pub mod agent_db_suite;
 pub mod local_postgres_cli;
 pub mod pg_audit;
 pub mod pg_rls_bench;

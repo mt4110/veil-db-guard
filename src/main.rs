@@ -34,6 +34,8 @@ enum Command {
     Audit(veil_db_guard::pg_audit::AuditArgs),
     /// Benchmark L0/L1/L2 PostgreSQL privilege & RLS protections and bypass vectors in an isolated DB.
     BenchRls(veil_db_guard::pg_rls_bench::BenchRlsArgs),
+    /// Run Lv 7 M1 AI agent DB defense suite (K-04 Supabase MCP RLS leak & K-05 Replit DB deletion).
+    AgentDbSuite(veil_db_guard::agent_db_suite::AgentDbSuiteArgs),
     /// Plan protection for an existing database from a common policy, offline.
     Guard {
         #[command(subcommand)]
@@ -256,6 +258,7 @@ async fn execute(cli: Cli, cancel: CancellationToken) -> Result<i32, GuardError>
         }
         Command::Audit(args) => veil_db_guard::pg_audit::execute(args, cancel).await,
         Command::BenchRls(args) => veil_db_guard::pg_rls_bench::execute(args, cancel).await,
+        Command::AgentDbSuite(args) => veil_db_guard::agent_db_suite::execute(args, cancel).await,
         Command::Guard { command } => {
             veil_db_guard::guard_cli::execute_with_cancel(command, cancel)
         }
