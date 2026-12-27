@@ -9,7 +9,7 @@ use veil_db_guard::{
 
 #[derive(Parser)]
 #[command(
-    version,
+    version = concat!(env!("CARGO_PKG_VERSION"), " (commit ", env!("VEIL_GIT_SHA"), ")"),
     about = "Plan, verify, and manage access protection for existing databases"
 )]
 struct Cli {
