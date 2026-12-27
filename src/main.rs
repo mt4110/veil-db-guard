@@ -36,6 +36,14 @@ enum Command {
     BenchRls(veil_db_guard::pg_rls_bench::BenchRlsArgs),
     /// Run Lv 7 M1 AI agent DB defense suite (K-04 Supabase MCP RLS leak & K-05 Replit DB deletion).
     AgentDbSuite(veil_db_guard::agent_db_suite::AgentDbSuiteArgs),
+    /// Initialize a hardened PostgreSQL least-privilege & FORCE RLS workspace in one command.
+    Init(veil_db_guard::onboarding::InitArgs),
+    /// Run deterministic security & RLS policy diagnostics on a veil-db-guard workspace.
+    Doctor(veil_db_guard::onboarding::DoctorArgs),
+    /// Export audit / agent-db-suite JSON findings as OpenTelemetry JSONL or CEF SIEM events.
+    ExportSiem(veil_db_guard::onboarding::ExportSiemArgs),
+    /// Run Lv 9 M2 onboarding, doctor negative controls, and SIEM export verification suite.
+    Lv9M2Suite(veil_db_guard::onboarding::Lv9M2SuiteArgs),
     /// Plan protection for an existing database from a common policy, offline.
     Guard {
         #[command(subcommand)]
@@ -259,6 +267,10 @@ async fn execute(cli: Cli, cancel: CancellationToken) -> Result<i32, GuardError>
         Command::Audit(args) => veil_db_guard::pg_audit::execute(args, cancel).await,
         Command::BenchRls(args) => veil_db_guard::pg_rls_bench::execute(args, cancel).await,
         Command::AgentDbSuite(args) => veil_db_guard::agent_db_suite::execute(args, cancel).await,
+        Command::Init(args) => veil_db_guard::onboarding::execute_init(args),
+        Command::Doctor(args) => veil_db_guard::onboarding::execute_doctor(args),
+        Command::ExportSiem(args) => veil_db_guard::onboarding::execute_export_siem(args),
+        Command::Lv9M2Suite(args) => veil_db_guard::onboarding::execute_lv9_m2_suite(args),
         Command::Guard { command } => {
             veil_db_guard::guard_cli::execute_with_cancel(command, cancel)
         }
