@@ -1,4 +1,5 @@
 pub mod adapters;
+pub mod agent_sql_guard;
 pub mod aws_inventory;
 pub mod config;
 pub mod core;

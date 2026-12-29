@@ -30,6 +30,11 @@ enum Command {
         #[arg(long)]
         allow_local_context_read: bool,
     },
+    /// Fail-closed SQL inspection & read-only SQLite guard for AI agents and MCP tools (Lv 45).
+    SqlGuard {
+        #[command(subcommand)]
+        command: veil_db_guard::agent_sql_guard::SqlGuardCommand,
+    },
     /// Read-only PostgreSQL privilege, column exposure, RLS, and bypass-vector audit.
     Audit(veil_db_guard::pg_audit::AuditArgs),
     /// Benchmark L0/L1/L2 PostgreSQL privilege & RLS protections and bypass vectors in an isolated DB.
@@ -680,6 +685,11 @@ async fn execute(cli: Cli, cancel: CancellationToken) -> Result<i32, GuardError>
             print_summary(&run, code);
             Ok(code)
         }
+        Command::SqlGuard { command } => veil_db_guard::agent_sql_guard::run_sql_guard(command)
+            .map_err(|msg| {
+                eprintln!("sql-guard error: {msg}");
+                GuardError::ConfigInvalid
+            }),
     }
 }
 #[tokio::main]

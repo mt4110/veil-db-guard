@@ -35,7 +35,24 @@ cargo run --locked -- audit --dsn-env VDG_DSN --policy examples/pg-audit-policy.
 
 マイグレーション後検証との統合（`verify-migration --with-audit`）やCIテンプレートは [運用ガイド](docs/pg-guard-guide.md)、実測設計と結果は [PostgreSQL権限・RLS実測と監査](docs/pg-audit-and-rls-bench.md) を参照してください。
 
-### 3. オフライン計画の生成（従来CLI）
+### 3. エージェント向け SQL ガード（`sql-guard`）
+
+ローカル SQLite や生成 SQL に対して、破壊的 DDL/DML（`DROP` / `TRUNCATE` / `ATTACH` 等）、無制限 `SELECT`、許可外テーブル越境、`PRAGMA` 変更を Fail-Closed に検査・遮断できます。
+
+```sh
+# 静的検査（JSON 出力）
+cargo run --locked -- sql-guard check \
+  --policy ./sql-guard-policy.json \
+  --sql "SELECT id, name FROM public.items LIMIT 20" --json
+
+# SQLite authorizer / 実行上限付き実行（読み取り専用既定）
+cargo run --locked -- sql-guard exec-sqlite \
+  --db ./app.sqlite \
+  --policy ./sql-guard-policy.json \
+  --sql "SELECT id, name FROM items LIMIT 10" --json
+```
+
+### 4. オフライン計画の生成（従来CLI）
 
 クラウド資格情報なしでサンプル計画を作ることもできます。
 
@@ -50,7 +67,7 @@ cat "$out/plan/plan.json"
 
 ## 対応範囲と検証状況
 
-現在は[開発プレビュー](https://github.com/mt4110/veil-db-guard/releases/tag/v0.1.0-dev)です。GCP Cloud SQL PostgreSQL、AWS RDS PostgreSQL／MySQLの限定構成に対応します。クラウド設定の変更には承認と `--allow-native-changes` が必要です。ローカル検証、過去の限定的なGCP実機試験、実クラウドでの未検証範囲は[対応表](docs/support-matrix.md)で確認できます。
+対象バージョンは `v0.1.0` です。GCP Cloud SQL PostgreSQL、AWS RDS PostgreSQL／MySQLの限定構成に対応します。クラウド設定の変更には承認と `--allow-native-changes` が必要です。ローカル検証、過去の限定的なGCP実機試験、実クラウドでの未検証範囲は[対応表](docs/support-matrix.md)で確認できます。
 
 観測用の接続は読み取り専用です。実DBでトランザクションを試す `probe` は、試験専用のスコープにスキーマやテーブルを作り、合成データを書き込みます。実行前に[接続試験の範囲](docs/probe-validation.md)を確認してください。
 
