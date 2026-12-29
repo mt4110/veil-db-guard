@@ -327,9 +327,32 @@ fn batch_from_other_database_is_refused_without_requesting_credentials() {
 }
 
 #[cfg(unix)]
+fn write_executable_script(path: &std::path::Path, script: &str) {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    static TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let name = path.file_name().unwrap().to_str().unwrap();
+    let tmp = path
+        .parent()
+        .unwrap()
+        .join(format!(".{name}.{}.{seq}.tmp", std::process::id()));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .unwrap();
+    file.write_all(script.as_bytes()).unwrap();
+    file.set_permissions(std::fs::Permissions::from_mode(0o700))
+        .unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    std::fs::rename(&tmp, path).unwrap();
+}
+
+#[cfg(unix)]
 fn fake_cli(role_id: &str, dbi: &str) -> (tempfile::TempDir, std::path::PathBuf) {
     use serde_json::json;
-    use std::os::unix::fs::PermissionsExt;
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("fake-aws");
     let response = |v: serde_json::Value| format!("printf '%s' '{v}'");
@@ -374,8 +397,7 @@ case "$1 $2" in
 esac
 "##
     );
-    std::fs::write(&path, script).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    write_executable_script(&path, &script);
     (directory, path)
 }
 
@@ -424,7 +446,7 @@ async fn role_credentials_uses_exact_sts_credentials_without_iam_or_rds_permissi
     let restricted =
         "case \"$1\" in iam|rds) exit 95;; esac\ncase \"$1 $2\" in\n  'sts get-caller-identity')";
     assert!(script.contains(marker));
-    std::fs::write(&path, script.replace(marker, restricted)).unwrap();
+    write_executable_script(&path, &script.replace(marker, restricted));
     let source = AwsCliPgAuthProvider::new(
         path,
         "explicit-recovery".into(),
@@ -451,14 +473,13 @@ async fn role_credentials_uses_exact_sts_credentials_without_iam_or_rds_permissi
 async fn fake_cli_rejects_a_different_sts_session_even_for_the_expected_role() {
     let (_dir, path) = fake_cli(RECOVERY_ID, "db-IMMUTABLE");
     let script = std::fs::read_to_string(&path).unwrap();
-    std::fs::write(
+    write_executable_script(
         &path,
-        script.replace(
+        &script.replace(
             &format!("{RECOVERY_ID}:test-session"),
             &format!("{RECOVERY_ID}:other-session"),
         ),
-    )
-    .unwrap();
+    );
     let source = AwsCliPgAuthProvider::new(
         path,
         "explicit-recovery".into(),
@@ -487,7 +508,7 @@ async fn fake_cli_rejects_secret_auth_fallback_and_malformed_auth_configuration(
         let marker = "\"DefaultAuthScheme\":\"IAM_AUTH\"";
         let replacement = format!("{marker},\"Auth\":{auth}");
         assert!(script.contains(marker));
-        std::fs::write(&path, script.replace(marker, &replacement)).unwrap();
+        write_executable_script(&path, &script.replace(marker, &replacement));
         let source = AwsCliPgAuthProvider::new(
             path,
             "explicit-recovery".into(),
@@ -503,14 +524,13 @@ async fn fake_cli_rejects_secret_auth_fallback_and_malformed_auth_configuration(
     }
     let (_dir, path) = fake_cli(RECOVERY_ID, "db-IMMUTABLE");
     let script = std::fs::read_to_string(&path).unwrap();
-    std::fs::write(
+    write_executable_script(
         &path,
-        script.replace(
+        &script.replace(
             "\"DefaultAuthScheme\":\"IAM_AUTH\"",
             "\"DefaultAuthScheme\":\"IAM_AUTH\",\"Auth\":[]",
         ),
-    )
-    .unwrap();
+    );
     let source = AwsCliPgAuthProvider::new(
         path,
         "explicit-recovery".into(),
@@ -543,7 +563,6 @@ async fn dropped_credential_future_kills_descendants_and_reaps_without_async_cle
 
 #[cfg(unix)]
 async fn assert_export_processes_stop(drop_future: bool) {
-    use std::os::unix::fs::PermissionsExt;
     let directory = tempfile::tempdir().unwrap();
     let executable = directory.path().join("fake-aws");
     let pid_file = directory.path().join("pids");
@@ -553,8 +572,7 @@ async fn assert_export_processes_stop(drop_future: bool) {
         "#!/bin/sh\n/bin/sleep 60 &\nchild=$!\nprintf '%s %s\\n' \"$$\" \"$child\" > '{}'\nwait \"$child\"\n",
         pid_file.display()
     );
-    std::fs::write(&executable, script).unwrap();
-    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    write_executable_script(&executable, &script);
     let cancel = CancellationToken::new();
     let source = AwsCliPgAuthProvider::new(
         executable,
