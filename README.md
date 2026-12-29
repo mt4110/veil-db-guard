@@ -42,14 +42,14 @@ cargo run --locked -- audit --dsn-env VDG_DSN --policy examples/pg-audit-policy.
 ```sh
 # 静的検査（JSON 出力）
 cargo run --locked -- sql-guard check \
-  --sql "SELECT id, name FROM public.items LIMIT 20" \
-  --allow-table public.items --max-limit 100 --json
+  --policy ./sql-guard-policy.json \
+  --sql "SELECT id, name FROM public.items LIMIT 20" --json
 
 # SQLite authorizer / 実行上限付き実行（読み取り専用既定）
 cargo run --locked -- sql-guard exec-sqlite \
   --db ./app.sqlite \
-  --sql "SELECT id, name FROM items LIMIT 10" \
-  --allow-table items --max-limit 100 --json
+  --policy ./sql-guard-policy.json \
+  --sql "SELECT id, name FROM items LIMIT 10" --json
 ```
 
 ### 4. オフライン計画の生成（従来CLI）

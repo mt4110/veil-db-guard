@@ -27,13 +27,13 @@ Fail-closed SQL screening and SQLite authorizer-enforced execution for coding ag
 
 ```sh
 cargo run --locked -- sql-guard check \
-  --sql "SELECT id, name FROM public.items LIMIT 20" \
-  --allow-table public.items --max-limit 100 --json
+  --policy ./sql-guard-policy.json \
+  --sql "SELECT id, name FROM public.items LIMIT 20" --json
 
 cargo run --locked -- sql-guard exec-sqlite \
   --db ./app.sqlite \
-  --sql "SELECT id, name FROM items LIMIT 10" \
-  --allow-table items --max-limit 100 --json
+  --policy ./sql-guard-policy.json \
+  --sql "SELECT id, name FROM items LIMIT 10" --json
 ```
 
 ## Supported profiles and validation
