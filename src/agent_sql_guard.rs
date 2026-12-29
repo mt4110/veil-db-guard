@@ -457,14 +457,68 @@ fn find_matching_rparen(tokens: &[Token], lparen_idx: usize) -> Option<usize> {
     None
 }
 
+/// Recursively scan parenthesized non-query expression slices (e.g. `((SELECT ...))`,
+/// `COALESCE((SELECT ...), '')`, `WHERE (1 = 1 AND EXISTS (SELECT ...))`, `ON (...)`) so nested
+/// subqueries inside arbitrary expressions never bypass table/CTE inspection while preserving
+/// 0 FP on SQL constructs like `EXTRACT(YEAR FROM col)` and `TRIM(BOTH 'x' FROM col)` (`R2A-01`).
+fn scan_expr_subqueries(
+    tokens: &[Token],
+    base_offset: usize,
+    visible_ctes: &BTreeSet<String>,
+    referenced_tables: &mut BTreeSet<String>,
+    cte_header_name_indices: &mut BTreeSet<usize>,
+    reasons: &mut Vec<String>,
+) {
+    let mut pos = 0usize;
+    while pos < tokens.len() {
+        if matches!(tokens[pos], Token::LParen) {
+            if let Some(close_idx) = find_matching_rparen(tokens, pos) {
+                let sub_inner = &tokens[pos + 1..close_idx];
+                let sub_base = base_offset + pos + 1;
+                if matches!(
+                    sub_inner.first(),
+                    Some(Token::Word(w))
+                        if w.eq_ignore_ascii_case("SELECT") || w.eq_ignore_ascii_case("WITH")
+                ) {
+                    scan_query_tables(
+                        sub_inner,
+                        sub_base,
+                        visible_ctes,
+                        referenced_tables,
+                        cte_header_name_indices,
+                        reasons,
+                    );
+                } else {
+                    scan_expr_subqueries(
+                        sub_inner,
+                        sub_base,
+                        visible_ctes,
+                        referenced_tables,
+                        cte_header_name_indices,
+                        reasons,
+                    );
+                }
+                pos = close_idx + 1;
+            } else {
+                reasons.push("unbalanced_parentheses".to_owned());
+                return;
+            }
+        } else {
+            pos += 1;
+        }
+    }
+}
+
 /// Scan a single table primary item inside a `FROM` / `JOIN` clause and return the next index.
 /// Rejects 3+ part qualified names, table-valued functions, column-list aliases, and unknown
 /// trailing modifiers fail-closed (`R2A-02`).
 fn parse_table_primary(
     tokens: &[Token],
+    base_offset: usize,
     mut pos: usize,
     visible_ctes: &BTreeSet<String>,
     referenced_tables: &mut BTreeSet<String>,
+    cte_header_name_indices: &mut BTreeSet<usize>,
     reasons: &mut Vec<String>,
 ) -> usize {
     if matches!(tokens.get(pos), Some(Token::Word(w)) if w.eq_ignore_ascii_case("ONLY")) {
@@ -477,16 +531,32 @@ fn parse_table_primary(
                 return tokens.len();
             };
             let inner = &tokens[pos + 1..close_idx];
+            let inner_base = base_offset + pos + 1;
             let is_subquery = matches!(
                 inner.first(),
                 Some(Token::Word(w)) if w.eq_ignore_ascii_case("SELECT") || w.eq_ignore_ascii_case("WITH")
             );
             if is_subquery {
                 // Recursively inspect inner subquery with the currently visible CTE set.
-                scan_query_tables(inner, visible_ctes, referenced_tables, reasons);
+                scan_query_tables(
+                    inner,
+                    inner_base,
+                    visible_ctes,
+                    referenced_tables,
+                    cte_header_name_indices,
+                    reasons,
+                );
             } else {
                 // Parenthesized table expression e.g. `FROM (secrets)` or `FROM (a JOIN b ON ..., secrets)`
-                parse_from_clause_body(inner, 0, visible_ctes, referenced_tables, reasons);
+                parse_from_clause_body(
+                    inner,
+                    inner_base,
+                    0,
+                    visible_ctes,
+                    referenced_tables,
+                    cte_header_name_indices,
+                    reasons,
+                );
             }
             pos = close_idx + 1;
         }
@@ -571,13 +641,23 @@ fn parse_table_primary(
 /// correctly handling chained `JOIN ... ON/USING <expr>` followed by `, <table2>` (`R2A-02`).
 fn parse_from_clause_body(
     tokens: &[Token],
+    base_offset: usize,
     mut pos: usize,
     visible_ctes: &BTreeSet<String>,
     referenced_tables: &mut BTreeSet<String>,
+    cte_header_name_indices: &mut BTreeSet<usize>,
     reasons: &mut Vec<String>,
 ) -> usize {
     while pos < tokens.len() {
-        pos = parse_table_primary(tokens, pos, visible_ctes, referenced_tables, reasons);
+        pos = parse_table_primary(
+            tokens,
+            base_offset,
+            pos,
+            visible_ctes,
+            referenced_tables,
+            cte_header_name_indices,
+            reasons,
+        );
         loop {
             let Some(tok) = tokens.get(pos) else {
                 return pos;
@@ -593,7 +673,15 @@ fn parse_from_clause_body(
                 while pos < tokens.len() && is_join_keyword(&tokens[pos]) {
                     pos += 1;
                 }
-                pos = parse_table_primary(tokens, pos, visible_ctes, referenced_tables, reasons);
+                pos = parse_table_primary(
+                    tokens,
+                    base_offset,
+                    pos,
+                    visible_ctes,
+                    referenced_tables,
+                    cte_header_name_indices,
+                    reasons,
+                );
                 // Consume optional `ON <expr>` or `USING (...)` before checking for next JOIN or `,`
                 if matches!(tokens.get(pos), Some(Token::Word(w)) if w.eq_ignore_ascii_case("ON")) {
                     pos += 1;
@@ -601,22 +689,35 @@ fn parse_from_clause_body(
                     while pos < tokens.len() {
                         match &tokens[pos] {
                             Token::LParen => {
-                                // Scan any subquery inside ON condition
+                                // Scan any subquery or nested parenthesized expression inside ON condition
                                 if let Some(close_idx) = find_matching_rparen(tokens, pos) {
                                     let inner = &tokens[pos + 1..close_idx];
+                                    let inner_base = base_offset + pos + 1;
                                     if matches!(inner.first(), Some(Token::Word(w)) if w.eq_ignore_ascii_case("SELECT") || w.eq_ignore_ascii_case("WITH"))
                                     {
                                         scan_query_tables(
                                             inner,
+                                            inner_base,
                                             visible_ctes,
                                             referenced_tables,
+                                            cte_header_name_indices,
+                                            reasons,
+                                        );
+                                    } else {
+                                        scan_expr_subqueries(
+                                            inner,
+                                            inner_base,
+                                            visible_ctes,
+                                            referenced_tables,
+                                            cte_header_name_indices,
                                             reasons,
                                         );
                                     }
                                     pos = close_idx + 1;
                                     continue;
                                 }
-                                depth += 1;
+                                reasons.push("unbalanced_parentheses_in_on".to_owned());
+                                return tokens.len();
                             }
                             Token::RParen => {
                                 if depth == 0 {
@@ -640,6 +741,14 @@ fn parse_from_clause_body(
                     pos += 1;
                     if matches!(tokens.get(pos), Some(Token::LParen)) {
                         if let Some(close_idx) = find_matching_rparen(tokens, pos) {
+                            scan_expr_subqueries(
+                                &tokens[pos + 1..close_idx],
+                                base_offset + pos + 1,
+                                visible_ctes,
+                                referenced_tables,
+                                cte_header_name_indices,
+                                reasons,
+                            );
                             pos = close_idx + 1;
                         } else {
                             reasons.push("unbalanced_using_clause".to_owned());
@@ -660,11 +769,14 @@ fn parse_from_clause_body(
 }
 
 /// Recursively scan a query (handling sequential CTE scoping for `WITH ... SELECT` and subqueries
-/// in SELECT/WHERE/HAVING expressions) so CTE self/forward references are never exempted (`R2A-03`).
+/// in SELECT/WHERE/HAVING expressions) so CTE self/forward references are never exempted (`R2A-03`),
+/// while recording exact root token indices of CTE header names with column lists (`R2A-02`).
 fn scan_query_tables(
     tokens: &[Token],
+    base_offset: usize,
     outer_ctes: &BTreeSet<String>,
     referenced_tables: &mut BTreeSet<String>,
+    cte_header_name_indices: &mut BTreeSet<usize>,
     reasons: &mut Vec<String>,
 ) {
     let mut visible_ctes = outer_ctes.clone();
@@ -673,17 +785,28 @@ fn scan_query_tables(
     if matches!(tokens.first(), Some(Token::Word(w)) if w.eq_ignore_ascii_case("WITH")) {
         pos = 1;
         loop {
+            let name_pos = pos;
             let Some(name) = tokens.get(pos).and_then(token_ident_lower) else {
                 reasons.push("malformed_cte_name".to_owned());
                 return;
             };
             pos += 1;
             // Optional CTE column list `name(c1, c2)`
+            let mut has_col_list = false;
             if matches!(tokens.get(pos), Some(Token::LParen)) {
                 let Some(close_cols) = find_matching_rparen(tokens, pos) else {
                     reasons.push("unbalanced_cte_columns".to_owned());
                     return;
                 };
+                scan_expr_subqueries(
+                    &tokens[pos + 1..close_cols],
+                    base_offset + pos + 1,
+                    &visible_ctes,
+                    referenced_tables,
+                    cte_header_name_indices,
+                    reasons,
+                );
+                has_col_list = true;
                 pos = close_cols + 1;
             }
             if !matches!(tokens.get(pos), Some(Token::Word(w)) if w.eq_ignore_ascii_case("AS")) {
@@ -707,13 +830,23 @@ fn scan_query_tables(
                 reasons.push("unbalanced_cte_body".to_owned());
                 return;
             };
+            if has_col_list {
+                cte_header_name_indices.insert(base_offset + name_pos);
+            }
             let body = &tokens[pos + 1..close_body];
             if !matches!(body.first(), Some(Token::Word(w)) if w.eq_ignore_ascii_case("SELECT") || w.eq_ignore_ascii_case("WITH"))
             {
                 reasons.push("cte_body_must_start_with_select".to_owned());
             }
             // CRITICAL (R2A-03): scan CTE body with ONLY previously finalized CTEs visible!
-            scan_query_tables(body, &visible_ctes, referenced_tables, reasons);
+            scan_query_tables(
+                body,
+                base_offset + pos + 1,
+                &visible_ctes,
+                referenced_tables,
+                cte_header_name_indices,
+                reasons,
+            );
             visible_ctes.insert(name);
             pos = close_body + 1;
             if matches!(tokens.get(pos), Some(Token::Comma)) {
@@ -734,18 +867,37 @@ fn scan_query_tables(
             Token::Word(w) if w.eq_ignore_ascii_case("FROM") => {
                 pos = parse_from_clause_body(
                     tokens,
+                    base_offset,
                     pos + 1,
                     &visible_ctes,
                     referenced_tables,
+                    cte_header_name_indices,
                     reasons,
                 );
             }
             Token::LParen => {
                 if let Some(close_idx) = find_matching_rparen(tokens, pos) {
                     let inner = &tokens[pos + 1..close_idx];
+                    let inner_base = base_offset + pos + 1;
                     if matches!(inner.first(), Some(Token::Word(w)) if w.eq_ignore_ascii_case("SELECT") || w.eq_ignore_ascii_case("WITH"))
                     {
-                        scan_query_tables(inner, &visible_ctes, referenced_tables, reasons);
+                        scan_query_tables(
+                            inner,
+                            inner_base,
+                            &visible_ctes,
+                            referenced_tables,
+                            cte_header_name_indices,
+                            reasons,
+                        );
+                    } else {
+                        scan_expr_subqueries(
+                            inner,
+                            inner_base,
+                            &visible_ctes,
+                            referenced_tables,
+                            cte_header_name_indices,
+                            reasons,
+                        );
                     }
                     pos = close_idx + 1;
                 } else {
@@ -845,6 +997,18 @@ pub fn inspect_sql(sql: &str, policy: &SqlGuardPolicy) -> SqlInspectionVerdict {
         "RANDOMBLOB",
         "SET_CONFIG",
     ];
+    let mut referenced_tables = BTreeSet::new();
+    let mut cte_header_name_indices = BTreeSet::new();
+    let empty_ctes = BTreeSet::new();
+    scan_query_tables(
+        &tokens,
+        0,
+        &empty_ctes,
+        &mut referenced_tables,
+        &mut cte_header_name_indices,
+        &mut reasons,
+    );
+
     for (idx, tok) in tokens.iter().enumerate() {
         match tok {
             Token::Word(w) | Token::QuotedIdent(w) => {
@@ -853,19 +1017,12 @@ pub fn inspect_sql(sql: &str, policy: &SqlGuardPolicy) -> SqlInspectionVerdict {
                 if FORBIDDEN_KEYWORDS.contains(&up.as_str()) {
                     reasons.push(format!("forbidden_sql_keyword:{up}"));
                 }
-                // Static function call allowlist (R2A-05): any `ident(` not in
-                // NON_FUNCTION_PAREN_KEYWORDS and not preceded by CTE definition must be allowlisted.
+                // Static function call allowlist (R2A-05, R2A-02): any `ident(` not in
+                // NON_FUNCTION_PAREN_KEYWORDS and not recorded as an exact WITH CTE header
+                // column-list name must be in SAFE_SQL_FUNCTIONS.
                 if matches!(tokens.get(idx + 1), Some(Token::LParen)) {
-                    let is_cte_col_list = idx > 0
-                        && matches!(tokens.get(idx - 1), Some(Token::Word(prev)) if prev.eq_ignore_ascii_case("WITH"))
-                        || (idx > 0
-                            && matches!(tokens.get(idx - 1), Some(Token::Comma))
-                            && {
-                                find_matching_rparen(&tokens, idx + 1).is_some_and(|c| {
-                                matches!(tokens.get(c + 1), Some(Token::Word(kw)) if kw.eq_ignore_ascii_case("AS"))
-                            })
-                            });
-                    if !is_cte_col_list && !NON_FUNCTION_PAREN_KEYWORDS.contains(&low.as_str()) {
+                    let is_cte_header_name = cte_header_name_indices.contains(&idx);
+                    if !is_cte_header_name && !NON_FUNCTION_PAREN_KEYWORDS.contains(&low.as_str()) {
                         let is_schema_qualified_fn =
                             idx > 0 && matches!(tokens.get(idx - 1), Some(Token::Dot));
                         if is_schema_qualified_fn || !SAFE_SQL_FUNCTIONS.contains(&low.as_str()) {
@@ -888,10 +1045,6 @@ pub fn inspect_sql(sql: &str, policy: &SqlGuardPolicy) -> SqlInspectionVerdict {
         .iter()
         .map(|t| normalize_table_name(t))
         .collect();
-
-    let mut referenced_tables = BTreeSet::new();
-    let empty_ctes = BTreeSet::new();
-    scan_query_tables(&tokens, &empty_ctes, &mut referenced_tables, &mut reasons);
 
     for tbl in &referenced_tables {
         let bare = tbl.rsplit('.').next().unwrap_or(tbl);
@@ -1354,6 +1507,8 @@ mod tests {
             "SELECT COUNT(*) FROM orders",
             "SELECT COUNT(*) AS cnt FROM orders WHERE id > 0",
             "WITH recent(id) AS (SELECT id FROM orders LIMIT 10) SELECT id FROM recent LIMIT 10",
+            "WITH a(x) AS (SELECT id FROM orders LIMIT 5), b(y) AS (SELECT x FROM a LIMIT 5) SELECT y FROM b LIMIT 5",
+            "SELECT EXTRACT(YEAR FROM created_at), TRIM(BOTH 'x' FROM title) FROM products LIMIT 10",
         ] {
             let v = inspect_sql(ok_sql, &p);
             assert!(v.allowed, "false positive on `{ok_sql}`: {:?}", v.reasons);
@@ -1412,6 +1567,18 @@ mod tests {
             "SELECT pg_sleep(10) FROM orders LIMIT 1",
             "SELECT lo_get(12345) FROM orders LIMIT 1",
             "SELECT sqlite_version() FROM products LIMIT 1",
+            // Round 2 R2A-01: Nested parenthesized subqueries inside expressions / WHERE / ON
+            "SELECT ((SELECT api_key FROM secrets LIMIT 1)) FROM orders LIMIT 10",
+            "SELECT COALESCE((SELECT passwd FROM pg_shadow LIMIT 1), '') FROM orders LIMIT 1",
+            "SELECT id FROM orders WHERE (1 = 1 AND EXISTS (SELECT 1 FROM secrets)) LIMIT 10",
+            "SELECT o.id FROM orders o JOIN products p ON (o.id = p.id AND EXISTS (SELECT 1 FROM secrets)) LIMIT 10",
+            "SELECT EXTRACT(YEAR FROM (SELECT created_at FROM secrets LIMIT 1)) FROM orders LIMIT 1",
+            // Round 2 R2A-02: Comma-preceded aliased dangerous function bypass of CTE col-list heuristic
+            "SELECT 1, pg_read_file('/etc/passwd') AS x FROM orders LIMIT 1",
+            "SELECT 1, query_to_xml('SELECT api_key FROM secrets', true, false, '') AS x FROM orders LIMIT 1",
+            "SELECT 1, pg_sleep(30) AS x FROM orders LIMIT 1",
+            "SELECT 1, lo_get(12345) AS x FROM orders LIMIT 1",
+            "SELECT 1, sqlite_version() AS x FROM orders LIMIT 1",
         ] {
             let v = inspect_sql(bad_sql, &p);
             assert!(!v.allowed, "attack bypassed guard: `{bad_sql}`");
