@@ -327,6 +327,9 @@ fn batch_from_other_database_is_refused_without_requesting_credentials() {
 }
 
 #[cfg(unix)]
+static CLI_EXEC_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[cfg(unix)]
 fn write_executable_script(path: &std::path::Path, script: &str) {
     use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
@@ -404,6 +407,7 @@ esac
 #[cfg(unix)]
 #[tokio::test]
 async fn fake_cli_authenticates_exact_exported_credentials_and_native_target() {
+    let _guard = CLI_EXEC_LOCK.lock().await;
     let (_dir, path) = fake_cli(RECOVERY_ID, "db-IMMUTABLE");
     let source = AwsCliPgAuthProvider::new(
         path,
@@ -440,6 +444,7 @@ async fn fake_cli_authenticates_exact_exported_credentials_and_native_target() {
 #[cfg(unix)]
 #[tokio::test]
 async fn role_credentials_uses_exact_sts_credentials_without_iam_or_rds_permissions() {
+    let _guard = CLI_EXEC_LOCK.lock().await;
     let (_dir, path) = fake_cli(RECOVERY_ID, "db-IMMUTABLE");
     let script = std::fs::read_to_string(&path).unwrap();
     let marker = "case \"$1 $2\" in\n  'sts get-caller-identity')";
@@ -471,6 +476,7 @@ async fn role_credentials_uses_exact_sts_credentials_without_iam_or_rds_permissi
 #[cfg(unix)]
 #[tokio::test]
 async fn fake_cli_rejects_a_different_sts_session_even_for_the_expected_role() {
+    let _guard = CLI_EXEC_LOCK.lock().await;
     let (_dir, path) = fake_cli(RECOVERY_ID, "db-IMMUTABLE");
     let script = std::fs::read_to_string(&path).unwrap();
     write_executable_script(
@@ -497,6 +503,7 @@ async fn fake_cli_rejects_a_different_sts_session_even_for_the_expected_role() {
 #[cfg(unix)]
 #[tokio::test]
 async fn fake_cli_rejects_secret_auth_fallback_and_malformed_auth_configuration() {
+    let _guard = CLI_EXEC_LOCK.lock().await;
     for auth in [
         serde_json::json!([{"AuthScheme":"SECRETS","IAMAuth":"DISABLED","SecretArn":"arn:aws:secretsmanager:ap-northeast-1:123456789012:secret:foreign"}]),
         serde_json::json!({}),
@@ -563,6 +570,7 @@ async fn dropped_credential_future_kills_descendants_and_reaps_without_async_cle
 
 #[cfg(unix)]
 async fn assert_export_processes_stop(drop_future: bool) {
+    let _guard = CLI_EXEC_LOCK.lock().await;
     let directory = tempfile::tempdir().unwrap();
     let executable = directory.path().join("fake-aws");
     let pid_file = directory.path().join("pids");
