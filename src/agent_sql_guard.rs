@@ -1034,13 +1034,36 @@ pub struct SqliteExecReport {
     pub row_count: usize,
 }
 
-/// Execute an agent SQL query against a SQLite database in strict read-only dual-layer mode:
+/// Execute a parameterless agent SQL query against a SQLite database in strict read-only dual-layer mode:
 /// Layer 1: `inspect_sql` static lexer/structural policy gate + function allowlist
 /// Layer 2: `SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON` + strict function/table allowlist
 ///          `authorizer` + `SQLITE_LIMIT_LENGTH` + `SQLITE_LIMIT_EXPR_DEPTH` + `progress_handler`.
+///
+/// Fails closed if `sql` contains any unbound SQL parameter placeholders (`?`, `?1`, `$1`, `:name`);
+/// callers with bound parameters must call [`execute_guarded_sqlite_with_params`].
 pub fn execute_guarded_sqlite(
     db_path: &Path,
     sql: &str,
+    policy: &SqlGuardPolicy,
+) -> Result<SqliteExecReport, String> {
+    execute_guarded_sqlite_core(db_path, sql, None, policy)
+}
+
+/// Execute a parameterized agent SQL query against a SQLite database in strict read-only dual-layer mode,
+/// verifying exact parameter arity (`stmt.parameter_count() == params.len()`) before binding `params`.
+pub fn execute_guarded_sqlite_with_params(
+    db_path: &Path,
+    sql: &str,
+    params: &[&dyn rusqlite::ToSql],
+    policy: &SqlGuardPolicy,
+) -> Result<SqliteExecReport, String> {
+    execute_guarded_sqlite_core(db_path, sql, Some(params), policy)
+}
+
+fn execute_guarded_sqlite_core(
+    db_path: &Path,
+    sql: &str,
+    params: Option<&[&dyn rusqlite::ToSql]>,
     policy: &SqlGuardPolicy,
 ) -> Result<SqliteExecReport, String> {
     let verdict = inspect_sql(sql, policy);
@@ -1116,6 +1139,7 @@ pub fn execute_guarded_sqlite(
     let mut stmt = conn
         .prepare(sql)
         .map_err(|e| format!("sqlite prepare denied/failed: {e}"))?;
+    let param_count = stmt.parameter_count();
     let columns: Vec<String> = stmt.column_names().map(ToOwned::to_owned).collect();
     let col_count = columns.len();
     let cap = verdict
@@ -1123,8 +1147,29 @@ pub fn execute_guarded_sqlite(
         .unwrap_or(policy.max_select_rows)
         .min(policy.max_select_rows) as usize;
 
+    let mut rows = match params {
+        None => {
+            if param_count > 0 {
+                return Err(
+                    "unbound SQL parameters require execute_guarded_sqlite_with_params".to_owned(),
+                );
+            }
+            stmt.query([])
+                .map_err(|e| format!("sqlite query error: {e}"))?
+        }
+        Some(bound) => {
+            if param_count != bound.len() {
+                return Err(format!(
+                    "SQL parameter count mismatch: statement expects {param_count}, got {}",
+                    bound.len()
+                ));
+            }
+            stmt.query(bound)
+                .map_err(|e| format!("sqlite query error: {e}"))?
+        }
+    };
+
     let mut rows_out = Vec::new();
-    let mut rows = stmt.raw_query();
     while let Some(row) = rows.next().map_err(|e| format!("sqlite row error: {e}"))? {
         if rows_out.len() >= cap {
             break;
@@ -1407,5 +1452,38 @@ mod tests {
             let res = execute_guarded_sqlite(&db, bad, &p).unwrap();
             assert!(!res.allowed, "SQLite guard failed to block `{bad}`");
         }
+
+        // R1-09: Parameterless `execute_guarded_sqlite` must fail closed on unbound placeholders
+        for unbound_sql in [
+            "SELECT id, title FROM products WHERE id = ? LIMIT 5",
+            "SELECT id, title FROM products WHERE id = $1 LIMIT 5",
+        ] {
+            let err = execute_guarded_sqlite(&db, unbound_sql, &p).unwrap_err();
+            assert!(
+                err.contains("unbound SQL parameters require execute_guarded_sqlite_with_params"),
+                "unexpected error for `{unbound_sql}`: {err}"
+            );
+        }
+
+        // Bound execution returns matched row and enforces strict parameter arity
+        let bound_ok = execute_guarded_sqlite_with_params(
+            &db,
+            "SELECT id, title FROM products WHERE id = $1 LIMIT 5",
+            &[&2_i64],
+            &p,
+        )
+        .unwrap();
+        assert!(bound_ok.allowed);
+        assert_eq!(bound_ok.row_count, 1);
+        assert_eq!(bound_ok.rows[0][1], serde_json::Value::from("gadget"));
+
+        let arity_err = execute_guarded_sqlite_with_params(
+            &db,
+            "SELECT id, title FROM products WHERE id = $1 LIMIT 5",
+            &[&1_i64, &2_i64],
+            &p,
+        )
+        .unwrap_err();
+        assert!(arity_err.contains("SQL parameter count mismatch"));
     }
 }

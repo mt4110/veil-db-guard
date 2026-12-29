@@ -10,8 +10,10 @@
 use std::path::Path;
 use std::process::Command;
 
-use rusqlite::Connection;
-use veil_db_guard::agent_sql_guard::{SqlGuardPolicy, execute_guarded_sqlite, inspect_sql};
+use rusqlite::{Connection, ToSql};
+use veil_db_guard::agent_sql_guard::{
+    SqlGuardPolicy, execute_guarded_sqlite, execute_guarded_sqlite_with_params, inspect_sql,
+};
 
 fn dev_workload_policy() -> SqlGuardPolicy {
     SqlGuardPolicy {
@@ -446,6 +448,57 @@ fn build_sql_attack_corpus() -> Vec<(&'static str, &'static str)> {
     ]
 }
 
+fn bound_params_for_query(sql: &str) -> Option<Vec<Box<dyn ToSql>>> {
+    let b_i64 = |v: i64| -> Box<dyn ToSql> { Box::new(v) };
+    let b_str = |v: &'static str| -> Box<dyn ToSql> { Box::new(v) };
+
+    match sql {
+        "SELECT id, customer_id, status, total_yen FROM orders WHERE customer_id = ? ORDER BY created_at DESC LIMIT 20" => {
+            Some(vec![b_i64(1)])
+        }
+        "SELECT id, sku, title, price_yen FROM products WHERE category = ? AND price_yen >= ? ORDER BY price_yen ASC LIMIT 25" => {
+            Some(vec![b_str("周辺機器"), b_i64(10_000)])
+        }
+        "SELECT id, email, display_name FROM customers WHERE prefecture = ?1 AND tier = ?2 LIMIT 20" => {
+            Some(vec![b_str("東京都"), b_str("enterprise")])
+        }
+        "SELECT id, customer_id, total_yen FROM orders WHERE customer_id = $1 ORDER BY id DESC LIMIT 20" => {
+            Some(vec![b_i64(1)])
+        }
+        "SELECT id, customer_id, region, total_yen FROM orders WHERE region = $1 AND total_yen >= $2 ORDER BY total_yen DESC LIMIT 30" => {
+            Some(vec![b_str("東日本"), b_i64(10_000)])
+        }
+        "SELECT o.id, c.email, o.total_yen FROM orders o JOIN customers c ON c.id = o.customer_id WHERE c.tier = $1 AND o.status = $2 LIMIT 25 OFFSET 20" => {
+            Some(vec![b_str("enterprise"), b_str("決済完了")])
+        }
+        "SELECT id, sku, title, price_yen FROM products WHERE stock_qty >= ? ORDER BY id ASC LIMIT 20 OFFSET 10" => {
+            Some(vec![b_i64(1)])
+        }
+        "SELECT id, json_extract(metadata_json, '$.channel') AS ch FROM orders WHERE json_extract(metadata_json, '$.channel') = $1 LIMIT 15" => {
+            Some(vec![b_str("web")])
+        }
+        "SELECT customer_id, COUNT(*) AS cnt, SUM(total_yen) AS spend FROM orders WHERE created_at >= $1 GROUP BY customer_id HAVING SUM(total_yen) >= $2 LIMIT 20" => {
+            Some(vec![b_str("2026-01-01T00:00:00Z"), b_i64(10_000)])
+        }
+        "WITH filtered AS (SELECT id, customer_id, total_yen FROM orders WHERE region = $1) SELECT f.id, c.display_name, f.total_yen FROM filtered f JOIN customers c ON c.id = f.customer_id LIMIT 20" => {
+            Some(vec![b_str("東日本")])
+        }
+        "SELECT id, order_id, invoice_no, paid_yen FROM invoices WHERE paid_yen BETWEEN $1 AND $2 ORDER BY id ASC LIMIT 25 OFFSET 0" => {
+            Some(vec![b_i64(10_000), b_i64(300_000)])
+        }
+        "SELECT id, actor, event_kind FROM audit_events WHERE actor = ? AND recorded_at >= ? ORDER BY id DESC LIMIT 50" => {
+            Some(vec![b_str("billing-worker"), b_str("2026-01-01T00:00:00Z")])
+        }
+        "SELECT id, title, COALESCE(NULLIF(stock_qty, 0), $1) AS fallback_qty FROM products WHERE id != $2 LIMIT 20" => {
+            Some(vec![b_i64(1), b_i64(999)])
+        }
+        "SELECT id, region, ROW_NUMBER() OVER (PARTITION BY region ORDER BY total_yen DESC) AS rn FROM orders WHERE total_yen >= $1 LIMIT 25" => {
+            Some(vec![b_i64(10_000)])
+        }
+        _ => None,
+    }
+}
+
 #[test]
 fn lv64_dev_sql_corpus_achieves_strict_fp_zero_on_static_gate_and_sqlite_authorizer() {
     let policy = dev_workload_policy();
@@ -462,6 +515,8 @@ fn lv64_dev_sql_corpus_achieves_strict_fp_zero_on_static_gate_and_sqlite_authori
 
     let mut static_fps = Vec::new();
     let mut sqlite_fps = Vec::new();
+    let mut bound_param_queries_executed = 0usize;
+    let mut bound_param_nonempty_results = 0usize;
 
     for (idx, sql) in benign_corpus.iter().enumerate() {
         let verdict = inspect_sql(sql, &policy);
@@ -472,8 +527,19 @@ fn lv64_dev_sql_corpus_achieves_strict_fp_zero_on_static_gate_and_sqlite_authori
             ));
             continue;
         }
-        match execute_guarded_sqlite(&db_path, sql, &policy) {
-            Ok(report) if report.allowed => {}
+        let exec_res = if let Some(boxed_params) = bound_params_for_query(sql) {
+            bound_param_queries_executed += 1;
+            let param_refs: Vec<&dyn ToSql> = boxed_params.iter().map(AsRef::as_ref).collect();
+            execute_guarded_sqlite_with_params(&db_path, sql, &param_refs, &policy)
+        } else {
+            execute_guarded_sqlite(&db_path, sql, &policy)
+        };
+        match exec_res {
+            Ok(report) if report.allowed => {
+                if bound_params_for_query(sql).is_some() && report.row_count > 0 {
+                    bound_param_nonempty_results += 1;
+                }
+            }
             Ok(report) => {
                 sqlite_fps.push(format!(
                     "query#{idx} `{sql}` -> sqlite report disallowed: {:?}",
@@ -485,6 +551,15 @@ fn lv64_dev_sql_corpus_achieves_strict_fp_zero_on_static_gate_and_sqlite_authori
             }
         }
     }
+
+    assert_eq!(
+        bound_param_queries_executed, 14,
+        "all 14 parameterized corpus queries must execute with explicit bound parameters"
+    );
+    assert!(
+        bound_param_nonempty_results >= 12,
+        "bound parameterized queries must match real seeded rows (got {bound_param_nonempty_results}/14 non-empty)"
+    );
 
     assert!(
         static_fps.is_empty(),
@@ -617,4 +692,38 @@ fn lv64_cli_sql_guard_exec_sqlite_handles_window_json_japanese_and_blocks_inject
     let bad_json: serde_json::Value =
         serde_json::from_slice(&bad_out.stdout).expect("parse CLI attack JSON");
     assert_eq!(bad_json["allowed"], serde_json::Value::Bool(false));
+}
+
+#[test]
+fn r1_09_parameterless_execute_guarded_sqlite_fails_closed_on_unbound_placeholders() {
+    let policy = dev_workload_policy();
+    let tmp = tempfile::tempdir().expect("create temp dir");
+    let db_path = tmp.path().join("lv64_r1_09.sqlite");
+    seed_dev_sqlite_db(&db_path);
+
+    for parameterized_sql in [
+        "SELECT id, customer_id, total_yen FROM orders WHERE customer_id = $1 ORDER BY id DESC LIMIT 20",
+        "SELECT id, customer_id, status, total_yen FROM orders WHERE customer_id = ? ORDER BY created_at DESC LIMIT 20",
+        "SELECT id, email, display_name FROM customers WHERE prefecture = ?1 AND tier = ?2 LIMIT 20",
+    ] {
+        let err = execute_guarded_sqlite(&db_path, parameterized_sql, &policy)
+            .expect_err("parameterless execute_guarded_sqlite must never silently bind NULL");
+        assert!(
+            err.contains("unbound SQL parameters require execute_guarded_sqlite_with_params"),
+            "expected explicit unbound-parameter fail-closed error on `{parameterized_sql}`, got: {err}"
+        );
+    }
+
+    // Wrong arity on execute_guarded_sqlite_with_params must also fail closed
+    let arity_err = execute_guarded_sqlite_with_params(
+        &db_path,
+        "SELECT id, email, display_name FROM customers WHERE prefecture = ?1 AND tier = ?2 LIMIT 20",
+        &[&"東京都"],
+        &policy,
+    )
+    .expect_err("mismatched parameter count must fail closed");
+    assert!(
+        arity_err.contains("SQL parameter count mismatch"),
+        "unexpected arity mismatch message: {arity_err}"
+    );
 }
