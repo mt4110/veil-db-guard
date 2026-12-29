@@ -21,9 +21,24 @@ cat "$out/plan/plan.json"
 
 The generated plan describes the sample sandbox. Follow the [offline walkthrough](docs/local-usage.md) to replay observations and read a report.
 
+### Agent SQL Guard (`sql-guard`)
+
+Fail-closed SQL screening and SQLite authorizer-enforced execution for coding agents and MCP tools (blocks destructive DDL/DML, `ATTACH`/`PRAGMA`, unallowlisted tables, and unbounded `SELECT`):
+
+```sh
+cargo run --locked -- sql-guard check \
+  --sql "SELECT id, name FROM public.items LIMIT 20" \
+  --allow-table public.items --max-limit 100 --json
+
+cargo run --locked -- sql-guard exec-sqlite \
+  --db ./app.sqlite \
+  --sql "SELECT id, name FROM items LIMIT 10" \
+  --allow-table items --max-limit 100 --json
+```
+
 ## Supported profiles and validation
 
-This is a [development preview](https://github.com/mt4110/veil-db-guard/releases/tag/v0.1.0-dev). The bounded profiles cover GCP Cloud SQL PostgreSQL and AWS RDS PostgreSQL or MySQL. Native changes require approval and `--allow-native-changes`. See the [support matrix](docs/support-matrix.md) for local results, earlier limited Cloud SQL trials, and the remaining cloud validation.
+Target release: `v0.1.0`. The bounded profiles cover GCP Cloud SQL PostgreSQL and AWS RDS PostgreSQL or MySQL. Native changes require approval and `--allow-native-changes`. See the [support matrix](docs/support-matrix.md) for local results, earlier limited Cloud SQL trials, and the remaining cloud validation.
 
 Observation connections are read-only. A transaction probe against a real database creates a schema and tables and writes synthetic data within a dedicated test scope. Review the [probe scope](docs/probe-validation.md) before running it.
 

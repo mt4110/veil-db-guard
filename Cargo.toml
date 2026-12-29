@@ -1,6 +1,6 @@
 [package]
 name = "veil-db-guard"
-version = "0.1.0-dev"
+version = "0.1.0"
 edition = "2024"
 rust-version = "1.98"
 publish = false
@@ -30,7 +30,7 @@ aws-sigv4 = { version = "1", features = ["sign-http"] }
 url = "2"
 ipnet = { version = "2", features = ["serde"] }
 libc = "0.2"
-rusqlite = { version = "=0.41.0", default-features = false, features = ["fallible_uint", "bundled"] }
+rusqlite = { version = "=0.41.0", default-features = false, features = ["fallible_uint", "bundled", "hooks", "limits"] }
 
 [build-dependencies]
 sha2 = "0.10.9"
