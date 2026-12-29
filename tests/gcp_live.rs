@@ -116,13 +116,14 @@ fn run_proxy(root: PathBuf, a: Vec<String>) {
     let port: u16 = a.iter().find_map(|x| x.strip_prefix("--port=")).unwrap().parse().unwrap();
     let _listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
     append(&root.join("pids"), &process::id().to_string());
-    println!("{{\"message\":\"Listening on 127.0.0.1:{port}\"}}");
-    let _ = std::io::stdout().flush();
+    let mut out = String::new();
     if a.iter().any(|x| x.contains("denied-connect-probe@")) {
         let msg = if root.join("unknown-403").exists() { "403 quota unavailable" } else { "403 cloudsql.instances.connect permission denied" };
-        println!("{{\"message\":\"{msg}\"}}");
-        let _ = std::io::stdout().flush();
+        out.push_str(&format!("{{\"message\":\"{msg}\"}}\n"));
     }
+    out.push_str(&format!("{{\"message\":\"Listening on 127.0.0.1:{port}\"}}\n"));
+    let _ = std::io::stdout().write_all(out.as_bytes());
+    let _ = std::io::stdout().flush();
     loop { thread::sleep(Duration::from_secs(1)); }
 }
 fn run_psql(root: PathBuf, a: Vec<String>) {
@@ -186,18 +187,26 @@ fn main() {
     })
 }
 fn script(path: &Path, mode: &str, root: &Path) {
+    use std::io::Write;
     let wrapper = format!(
         "#!/bin/sh\nexec '{}' '{}' '{}' \"$@\"\n",
         mock_bin().display(),
         mode,
         root.display()
     );
-    fs::write(path, wrapper).unwrap();
-    #[cfg(unix)]
+    let tmp = path.with_extension("tmp");
     {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut f = fs::File::create(&tmp).unwrap();
+        f.write_all(wrapper.as_bytes()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(fs::Permissions::from_mode(0o700))
+                .unwrap();
+        }
+        f.sync_all().unwrap();
     }
+    fs::rename(&tmp, path).unwrap();
 }
 impl Fixture {
     fn new() -> Self {
