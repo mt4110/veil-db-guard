@@ -99,6 +99,7 @@ enum Token {
     Word(String),
     QuotedIdent(String),
     Number(String),
+    Placeholder,
     StringLit,
     Semicolon,
     Dot,
@@ -160,7 +161,45 @@ fn tokenize_sql(sql: &str) -> Result<Vec<Token>, String> {
             return Err("bracketed identifiers are disallowed by agent SQL guard".to_owned());
         }
         if b == b'$' {
+            // Allow positional query parameters `$1`..`$99999` (`$[1-9][0-9]{0,4}`) when not
+            // followed by `$` or identifier bytes; reject PostgreSQL dollar-quoting (`$$`, `$tag$`,
+            // `$1$`) fail-closed.
+            if i + 1 < bytes.len() && matches!(bytes[i + 1], b'1'..=b'9') {
+                let mut end = i + 2;
+                while end < bytes.len() && end - (i + 1) < 5 && bytes[end].is_ascii_digit() {
+                    end += 1;
+                }
+                let boundary_ok = match bytes.get(end).copied() {
+                    None => true,
+                    Some(next) => {
+                        next != b'$' && !next.is_ascii_alphanumeric() && next != b'_' && next < 0x80
+                    }
+                };
+                if boundary_ok {
+                    i = end;
+                    tokens.push(Token::Placeholder);
+                    continue;
+                }
+            }
             return Err("dollar-quoted SQL literals are disallowed by agent SQL guard".to_owned());
+        }
+        if b == b'?' {
+            // Standard `?` or numbered `?1`..`?99999` bind parameter placeholder.
+            let mut end = i + 1;
+            if end < bytes.len() && matches!(bytes[end], b'1'..=b'9') {
+                end += 1;
+                while end < bytes.len() && end - (i + 1) < 5 && bytes[end].is_ascii_digit() {
+                    end += 1;
+                }
+            }
+            if let Some(&next) = bytes.get(end)
+                && (next.is_ascii_alphanumeric() || next == b'_' || next >= 0x80)
+            {
+                return Err("malformed parameter placeholder in SQL".to_owned());
+            }
+            i = end;
+            tokens.push(Token::Placeholder);
+            continue;
         }
         if (b == b'u' || b == b'U')
             && i + 2 < bytes.len()
@@ -214,14 +253,21 @@ fn tokenize_sql(sql: &str) -> Result<Vec<Token>, String> {
                     closed = true;
                     break;
                 }
-                ident.push(bytes[i] as char);
-                i += 1;
+                let ch = sql[i..]
+                    .chars()
+                    .next()
+                    .ok_or_else(|| "invalid UTF-8 inside quoted identifier".to_owned())?;
+                ident.push(ch);
+                i += ch.len_utf8();
             }
             if !closed {
                 return Err("unterminated quoted identifier in SQL".to_owned());
             }
             tokens.push(Token::QuotedIdent(ident));
             continue;
+        }
+        if b >= 0x80 {
+            return Err("unquoted non-ASCII character rejected in SQL".to_owned());
         }
         if b.is_ascii_alphabetic() || b == b'_' {
             let start = i;
@@ -307,6 +353,7 @@ fn is_join_keyword(tok: &Token) -> bool {
 const SAFE_SQL_FUNCTIONS: &[&str] = &[
     "count",
     "sum",
+    "total",
     "avg",
     "min",
     "max",
@@ -319,8 +366,13 @@ const SAFE_SQL_FUNCTIONS: &[&str] = &[
     "coalesce",
     "ifnull",
     "nullif",
+    "iif",
     "abs",
     "round",
+    "sign",
+    "ceil",
+    "ceiling",
+    "floor",
     "trim",
     "ltrim",
     "rtrim",
@@ -337,6 +389,21 @@ const SAFE_SQL_FUNCTIONS: &[&str] = &[
     "left",
     "right",
     "replace",
+    "json_extract",
+    "json_type",
+    "json_valid",
+    "json_array_length",
+    "row_number",
+    "rank",
+    "dense_rank",
+    "ntile",
+    "lag",
+    "lead",
+    "first_value",
+    "last_value",
+    "nth_value",
+    "percent_rank",
+    "cume_dist",
 ];
 
 /// Keywords that legitimately precede `(` without being a function call.
@@ -347,6 +414,7 @@ const NON_FUNCTION_PAREN_KEYWORDS: &[&str] = &[
     "and",
     "or",
     "as",
+    "by",
     "on",
     "using",
     "from",
@@ -897,8 +965,10 @@ pub fn inspect_sql(sql: &str, policy: &SqlGuardPolicy) -> SqlInspectionVerdict {
                 let tail_ok = match tokens.get(idx + 2) {
                     None => true,
                     Some(Token::Word(kw)) if kw.eq_ignore_ascii_case("OFFSET") => {
-                        matches!(tokens.get(idx + 3), Some(Token::Number(_)))
-                            && tokens.get(idx + 4).is_none()
+                        matches!(
+                            tokens.get(idx + 3),
+                            Some(Token::Number(_) | Token::Placeholder)
+                        ) && tokens.get(idx + 4).is_none()
                     }
                     _ => false,
                 };
@@ -1054,9 +1124,7 @@ pub fn execute_guarded_sqlite(
         .min(policy.max_select_rows) as usize;
 
     let mut rows_out = Vec::new();
-    let mut rows = stmt
-        .query([])
-        .map_err(|e| format!("sqlite query failed: {e}"))?;
+    let mut rows = stmt.raw_query();
     while let Some(row) = rows.next().map_err(|e| format!("sqlite row error: {e}"))? {
         if rows_out.len() >= cap {
             break;
