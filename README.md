@@ -37,7 +37,7 @@ cargo run --locked -- audit --dsn-env VDG_DSN --policy examples/pg-audit-policy.
 
 ### 3. エージェント向け SQL ガード（`sql-guard`）
 
-ローカル SQLite や生成 SQL に対して、破壊的 DDL/DML（`DROP` / `TRUNCATE` / `ATTACH` 等）、無制限 `SELECT`、許可外テーブル越境、`PRAGMA` 変更を Fail-Closed に検査・遮断できます。
+ローカル SQLite や生成 SQL に対して、破壊的 DDL/DML（`DROP` / `TRUNCATE` / `ATTACH` 等）、無制限 `SELECT`、許可外テーブル越境、入れ子サブクエリや未許可関数、`PRAGMA` 変更を Fail-Closed に検査・遮断できます。
 
 ```sh
 # 静的検査（JSON 出力）
@@ -51,6 +51,8 @@ cargo run --locked -- sql-guard exec-sqlite \
   --policy ./sql-guard-policy.json \
   --sql "SELECT id, name FROM items LIMIT 10" --json
 ```
+
+ライブラリ利用時は、バインド変数（`?` / `$1`）を含むクエリを `execute_guarded_sqlite_with_params` でパラメータ個数厳格一致のうえ読み取り専用実行できます（`execute_guarded_sqlite` は未バインドプレースホルダを Fail-Closed 拒否します）。開発者向け読み取り専用 SQL（多段 `JOIN` / `WITH` CTE / ウィンドウ関数 / `json_extract` / ページネーション等）の誤検知ゼロ校正と攻撃遮断は `tests/lv64_dev_sql_fp_zero.rs` で回帰検証しています。
 
 ### 4. オフライン計画の生成（従来CLI）
 
